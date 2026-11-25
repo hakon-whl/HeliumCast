@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Helium Cast</title>
+<style>
+  :root {
+    --bg: #111215;
+    --surface: #181a1f;
+    --surface-hover: #20232a;
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #eef0f4;
+    --muted: #848c9c;
+    --accent: #528bff;
+    --live: #22c55e;
+    --live-bg: rgba(34, 197, 94, 0.11);
+    --danger: #ef4444;
+    --danger-bg: rgba(239, 68, 68, 0.14);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 304px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+    padding: 10px;
+  }
+  .app { display: flex; flex-direction: column; gap: 8px; }
+
+  /* Header */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 2px 4px;
+  }
+  .title-wrap { display: flex; align-items: center; gap: 7px; }
+  .title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em; }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--muted);
+    opacity: 0.6;
+  }
+  .status-pill.live { color: var(--live); background: var(--live-bg); border-color: rgba(34,197,94,0.28); }
+  .status-pill.live .dot { background: var(--live); opacity: 1; }
+  .status-pill.busy { color: var(--accent); border-color: rgba(82,139,255,0.3); }
+  .status-pill.busy .dot { background: var(--accent); opacity: 1; }
+  .status-pill.err { color: var(--danger); background: var(--danger-bg); border-color: rgba(239,68,68,0.3); }
+  .status-pill.err .dot { background: var(--danger); opacity: 1; }
+
+  .header-actions { display: flex; align-items: center; gap: 2px; }
+  .icon-btn {
+    width: 26px; height: 26px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .icon-btn.active { background: var(--surface-hover); color: var(--text); }
+  .icon-btn svg { width: 14px; height: 14px; }
+  .spinning svg { animation: spin 0.75s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Error banner */
+  .error-box {
+    display: none;
+    font-size: 11.5px;
+    color: #fca5a5;
+    background: var(--danger-bg);
+    border: 1px solid rgba(239,68,68,0.28);
+    border-radius: 8px;
+    padding: 7px 9px;
+  }
+  .error-box.visible { display: block; }
+
+  /* Active playback bar */
+  .active-card {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    background: var(--surface);
+    border: 1px solid rgba(34, 197, 94, 0.28);
+    border-radius: 9px;
+    padding: 9px 10px;
+  }
+  .active-card.visible { display: flex; }
+  .active-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .active-info { min-width: 0; }
+  .active-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .active-meta { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .stop-btn {
+    display: inline-flex; align-items: center; gap: 5px;
+    background: var(--danger-bg);
+    color: #f87171;
+    border: 1px solid rgba(239,68,68,0.28);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .stop-btn:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
+
+  .vol-row { display: flex; align-items: center; gap: 7px; }
+  .vol-slider {
+    flex: 1;
+    -webkit-appearance: none;
+    appearance: none;
+    height: 3px;
+    border-radius: 99px;
+    background: rgba(255,255,255,0.14);
+    outline: none;
+    cursor: pointer;
+  }
+  .vol-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 11px; height: 11px;
+    border-radius: 50%;
+    background: var(--text);
+    cursor: pointer;
+  }
+  .vol-pct {
+    width: 28px;
+    text-align: right;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Device list */
+  .devices { display: flex; flex-direction: column; gap: 3px; max-height: 256px; overflow-y: auto; }
+  .dev-btn {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    color: var(--text);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 7px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .dev-btn:hover { background: var(--surface); }
+  .dev-btn.selected { background: var(--live-bg); border-color: rgba(34,197,94,0.22); }
+  .dev-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .dev-ico {
+    width: 26px; height: 26px;
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--muted);
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .dev-btn:hover .dev-ico { color: var(--text); }
+  .dev-btn.selected .dev-ico { background: rgba(34,197,94,0.18); color: var(--live); }
+  .dev-ico svg { width: 14px; height: 14px; }
+  .dev-text { min-width: 0; }
+  .dev-name { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dev-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dev-state { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .dev-btn.selected .dev-state { color: var(--live); font-weight: 600; }
+
+  .empty {
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 20px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+  }
+
+  /* Collapsible settings drawer (hidden by default for minimal UI) */
+  .settings-drawer {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .settings-drawer.open { display: flex; }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .setting-label { font-size: 11.5px; color: var(--muted); }
+  .seg {
+    display: inline-flex;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .seg button.active { background: var(--surface-hover); color: var(--text); font-weight: 600; }
+  .log-toggle {
+    background: none;
+    border: none;
+    color: var(--muted);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+    padding: 2px 0;
+  }
+  .log-toggle:hover { color: var(--text); }
+  pre.logs {
+    display: none;
+    background: #0c0d10;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: #9aa4b6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 110px;
+    overflow-y: auto;
+  }
+  pre.logs.open { display: block; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="header">
+    <div class="title-wrap">
+      <span class="title">Cast</span>
+      <span id="statusPill" class="status-pill"><span class="dot"></span><span id="statusText">Bereit</span></span>
+    </div>
+    <div class="header-actions">
+      <button id="refreshBtn" class="icon-btn" title="Geräte aktualisieren" aria-label="Aktualisieren">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+        </svg>
+      </button>
+      <button id="settingsBtn" class="icon-btn" title="Einstellungen" aria-label="Einstellungen">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+          <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+          <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+          <line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="errorBox" class="error-box"></div>
+
+  <div id="activeCard" class="active-card">
+    <div class="active-row">
+      <div class="active-info">
+        <div id="activeName" class="active-name">–</div>
+        <div id="activeMeta" class="active-meta">–</div>
+      </div>
+      <button id="stopBtn" class="stop-btn">Stop</button>
+    </div>
+    <div class="vol-row">
+      <button id="muteBtn" class="icon-btn" title="Stummschalten" aria-label="Stummschalten">
+        <svg id="volIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+          <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+        </svg>
+      </button>
+      <input id="volSlider" class="vol-slider" type="range" min="0" max="100" value="50">
+      <span id="volPct" class="vol-pct">50%</span>
+    </div>
+  </div>
+
+  <div id="devicesList" class="devices">
+    <div class="empty">Suche Geräte…</div>
+  </div>
+
+  <div id="settingsDrawer" class="settings-drawer">
+    <div class="setting-row">
+      <span class="setting-label">Quelle</span>
+      <div class="seg">
+        <button id="modeHelium" class="active">Helium</button>
+        <button id="modeSystem">PC</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <span class="setting-label">Latenz</span>
+      <div class="seg">
+        <button id="lat60" class="active">60 ms</button>
+        <button id="lat120">120 ms</button>
+        <button id="lat220">220 ms</button>
+      </div>
+    </div>
+    <button id="logToggle" class="log-toggle">Debug-Log anzeigen</button>
+    <pre id="debugLogs" class="logs">Noch keine Einträge.</pre>
+  </div>
+</div>
+<script src="popup.js"></script>
+</body>
+</html>

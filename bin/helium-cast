@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""CLI helper for Helium Cast Daemon (http://127.0.0.1:18475)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.request
+
+BASE = "http://127.0.0.1:18475"
+
+
+def api(method: str, path: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(f"{BASE}{path}", data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode("utf-8"))
+        except Exception:
+            print(f"HTTP-Fehler {e.code}: {e.reason}", file=sys.stderr)
+            sys.exit(1)
+    except urllib.error.URLError as e:
+        print(f"Daemon nicht erreichbar ({BASE}): {e.reason}", file=sys.stderr)
+        print("Starten mit: systemctl --user start helium-cast.service", file=sys.stderr)
+        sys.exit(1)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="helium-cast", description="Ultra-Low-Latency Google Cast Audio für Helium")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="Alle gefundenen Google-Cast-Geräte und Gruppen anzeigen")
+    p_start = sub.add_parser("start", help="Audio-Casting zu einem Gerät/einer Gruppe starten")
+    p_start.add_argument("device", help="Gerätename (z. B. Living Room, All Speakers) oder IP")
+    p_start.add_argument("--system", action="store_true", help="Gesamten PC-Ton statt nur Helium casten")
+    p_start.add_argument("--latency", type=int, default=None, help="Ziel-Latenz in ms (40-600, Standard: 60 Einzel / 80 Gruppe)")
+
+    sub.add_parser("stop", help="Aktives Casting stoppen")
+    sub.add_parser("status", help="Aktuellen Cast-Status & Telemetrie anzeigen")
+
+    p_vol = sub.add_parser("volume", help="Lautstärke (0-100) setzen")
+    p_vol.add_argument("percent", type=int)
+
+    args = parser.parse_args()
+
+    if args.cmd == "list":
+        res = api("GET", "/api/devices")
+        devs = res.get("devices", [])
+        if not devs:
+            print("Keine Google-Cast-Geräte im Netz gefunden.")
+            return 0
+        for d in devs:
+            kind = "Gruppe" if d["is_group"] else d["model"]
+            vol = f" | Vol {int(round(d['volume']*100))}%" if d.get("volume") is not None else ""
+            print(f"  {'[G]' if d['is_group'] else '[S]'} {d['name']:<18} ({kind})  {d['ip']}:{d['port']}{vol}")
+        return 0
+
+    if args.cmd == "start":
+        devs = api("GET", "/api/devices?probe=0").get("devices", [])
+        q = args.device.lower()
+        match = next((d for d in devs if d["name"].lower() == q or d["ip"] == q), None)
+        if not match:
+            match = next((d for d in devs if q in d["name"].lower()), None)
+        if not match:
+            print(f"Gerät '{args.device}' nicht gefunden. Verfügbar: {[d['name'] for d in devs]}", file=sys.stderr)
+            return 1
+        mode = "system" if args.system else "helium"
+        payload = {
+            "ip": match["ip"],
+            "port": match["port"],
+            "name": match["name"],
+            "model": match["model"],
+            "is_group": match["is_group"],
+            "mode": mode,
+        }
+        if args.latency is not None:
+            payload["latency_ms"] = args.latency
+        st = api("POST", "/api/cast", payload)
+        if st.get("casting"):
+            print(f"Verbunden mit {match['name']} ({mode}, {st['transport']}, Ziel={st['target_delay_ms']}ms) – Status: {st['state']}")
+            return 0
+        print(f"Fehler: {st.get('error')}", file=sys.stderr)
+        return 1
+
+    if args.cmd == "stop":
+        api("POST", "/api/stop", {})
+        print("Casting gestoppt.")
+        return 0
+
+    if args.cmd == "volume":
+        lvl = max(0, min(100, args.percent)) / 100.0
+        res = api("POST", "/api/volume", {"level": lvl})
+        print("OK" if res.get("ok") else "Fehlgeschlagen")
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "status":
+        st = api("GET", "/api/status")
+        dev = st.get("device")
+        if st.get("casting") and dev:
+            print(
+                f"Status: {st['state']} | Ziel: {dev['name']} ({dev['ip']}:{dev['port']}) "
+                f"| Modus: {st['mode']} | Transport: {st['transport']}"
+            )
+            if st.get("transport") == "udp_opus":
+                print(
+                    f"Latenz: {st.get('receiver_delay_ms')} ms (Ziel {st.get('target_delay_ms')} ms) "
+                    f"| Frames: {st['frames_sent']} | ACKs: {st['acks_received']} | Retries: {st['retransmits']} "
+                    f"| Routed Helium-Streams: {st['routed_streams']}"
+                )
+            else:
+                print(f"Stream: {st['bytes_sent'] // 1024} KiB | Routed Helium-Streams: {st['routed_streams']}")
+            if st.get("volume") is not None:
+                print(f"Lautstärke: {int(round(st['volume']*100))}% (Mute: {st['muted']})")
+        else:
+            print(f"Status: {st['state']}" + (f" | Fehler: {st['error']}" if st.get("error") else ""))
+        logs = st.get("logs", [])[-10:]
+        if logs:
+            print("\nLetzte Logs:")
+            for line in logs:
+                print(" ", line)
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1456 @@
+#!/usr/bin/python3
+"""Helium Cast Audio Daemon (Ultra-Low-Latency Cast Streaming Edition).
+
+Primary transport: Google Cast Streaming v1 (App ID 85CDB22F) over UDP RTP
+with 10 ms restricted-lowdelay Opus, AES-128-CTR frame encryption, RTCP Sender
+Reports, and RTCP CAST NACK retransmission -> ~60-120 ms end-to-end latency
+(down from ~4000 ms with HTTP MP3).
+
+Automatic fallback: Default Media Receiver (CC1AD845) over HTTP WAV/MP3 if a
+target device rejects 85CDB22F.
+"""
+
+from __future__ import annotations
+
+import atexit
+import collections
+import concurrent.futures
+import http.server
+import json
+import os
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+Gst.init(None)
+
+API_HOST = "127.0.0.1"
+API_PORT = 18475
+SINK_NAME = "helium_cast_sink"
+CAST_STREAMING_AUDIO_APP_ID = "85CDB22F"
+DEFAULT_MEDIA_RECEIVER_APP_ID = "CC1AD845"
+UI_HTML_PATH = Path(__file__).with_name("ui.html")
+
+OPUS_FRAME_MS = 10
+OPUS_SAMPLE_RATE = 48000
+OPUS_SAMPLES_PER_FRAME = OPUS_SAMPLE_RATE * OPUS_FRAME_MS // 1000  # 480
+OPUS_BITRATE = 256000
+RTP_PAYLOAD_TYPE_OPUS = 127
+SENDER_SSRC = 1
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Google Cast v2 Protobuf Framing
+# ---------------------------------------------------------------------------
+
+def _encode_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _encode_str(field_no: int, value: str) -> bytes:
+    raw = value.encode("utf-8")
+    return _encode_varint((field_no << 3) | 2) + _encode_varint(len(raw)) + raw
+
+
+def encode_cast_message(src: str, dst: str, namespace: str, payload: Dict[str, Any]) -> bytes:
+    payload_str = json.dumps(payload, separators=(",", ":"))
+    body = (
+        b"\x08\x00"  # protocol_version = CASTV2_1_0 (0)
+        + _encode_str(2, src)
+        + _encode_str(3, dst)
+        + _encode_str(4, namespace)
+        + b"\x28\x00"  # payload_type = STRING (0)
+        + _encode_str(6, payload_str)
+    )
+    return struct.pack(">I", len(body)) + body
+
+
+def decode_cast_message(buf: bytes) -> Dict[str, Any]:
+    i = 0
+    n = len(buf)
+    fields: Dict[int, Any] = {}
+    while i < n:
+        tag = buf[i]
+        i += 1
+        field_no = tag >> 3
+        wire_type = tag & 7
+        if wire_type == 0:
+            val = 0
+            shift = 0
+            while True:
+                b = buf[i]
+                i += 1
+                val |= (b & 0x7F) << shift
+                shift += 7
+                if not (b & 0x80):
+                    break
+            fields[field_no] = val
+        elif wire_type == 2:
+            length = 0
+            shift = 0
+            while True:
+                b = buf[i]
+                i += 1
+                length |= (b & 0x7F) << shift
+                shift += 7
+                if not (b & 0x80):
+                    break
+            fields[field_no] = buf[i : i + length]
+            i += length
+        else:
+            break
+
+    payload_raw = fields.get(6, b"{}")
+    try:
+        payload_json = json.loads(payload_raw.decode("utf-8", "replace"))
+    except Exception:
+        payload_json = {}
+
+    return {
+        "src": fields.get(2, b"").decode("utf-8", "replace"),
+        "dst": fields.get(3, b"").decode("utf-8", "replace"),
+        "ns": fields.get(4, b"").decode("utf-8", "replace"),
+        "payload": payload_json,
+    }
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError("Cast socket closed")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def recv_cast_message(sock: socket.socket) -> Dict[str, Any]:
+    hdr = _recv_exact(sock, 4)
+    msg_len = struct.unpack(">I", hdr)[0]
+    if msg_len > 2 * 1024 * 1024:
+        raise ValueError(f"Unexpected Cast message length: {msg_len}")
+    return decode_cast_message(_recv_exact(sock, msg_len))
+
+
+def open_cast_tls(host: str, port: int, timeout: float = 4.0) -> ssl.SSLSocket:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw = socket.create_connection((host, port), timeout=timeout)
+    sock = ctx.wrap_socket(raw)
+    sock.settimeout(timeout)
+    return sock
+
+
+# ---------------------------------------------------------------------------
+# Cast Streaming v1 (OpenScreen) RTP / AES-128-CTR / RTCP Helpers
+# ---------------------------------------------------------------------------
+
+def encrypt_cast_frame(aes_key: bytes, iv_mask: bytes, frame_id: int, plaintext: bytes) -> bytes:
+    nonce = bytearray(16)
+    struct.pack_into(">I", nonce, 8, frame_id & 0xFFFFFFFF)
+    for idx in range(16):
+        nonce[idx] ^= iv_mask[idx]
+    enc = Cipher(algorithms.AES(aes_key), modes.CTR(bytes(nonce))).encryptor()
+    return enc.update(plaintext) + enc.finalize()
+
+
+def build_cast_rtp_packet(
+    pt: int, seq: int, rtp_ts: int, ssrc: int, frame_id: int, encrypted_payload: bytes
+) -> bytes:
+    return (
+        struct.pack(
+            "!BBHIIBBHHB",
+            0x80,  # V=2, P=0, X=0, CC=0
+            0x80 | (pt & 0x7F),  # M=1 (last packet of frame), PT
+            seq & 0xFFFF,
+            rtp_ts & 0xFFFFFFFF,
+            ssrc & 0xFFFFFFFF,
+            0xC0,  # K=1 (keyframe), R=1 (has ref_frame_id), EXT=0
+            frame_id & 0xFF,
+            0,  # packet_id = 0
+            0,  # max_packet_id = 0
+            frame_id & 0xFF,  # ref_frame_id
+        )
+        + encrypted_payload
+    )
+
+
+def build_rtcp_sr(ssrc: int, rtp_ts: int, pkt_count: int, octet_count: int) -> bytes:
+    now_ntp = time.time() + 2208988800.0
+    ntp_sec = int(now_ntp) & 0xFFFFFFFF
+    ntp_frac = int((now_ntp - int(now_ntp)) * (1 << 32)) & 0xFFFFFFFF
+    return struct.pack(
+        "!BBHIIIIII",
+        0x80,  # V=2, P=0, RC=0
+        200,  # PT=SR
+        6,  # 28 bytes = (6 + 1) * 4
+        ssrc & 0xFFFFFFFF,
+        ntp_sec,
+        ntp_frac,
+        rtp_ts & 0xFFFFFFFF,
+        pkt_count & 0xFFFFFFFF,
+        octet_count & 0xFFFFFFFF,
+    )
+
+
+def parse_rtcp_cast_feedback(data: bytes) -> Tuple[Optional[int], Optional[int], List[int]]:
+    """Parse compound RTCP for CAST feedback.
+
+    Returns (last_ack_frame_id, receiver_playout_delay_ms, lost_frame_ids).
+    """
+    i = 0
+    n = len(data)
+    last_ack: Optional[int] = None
+    playout_ms: Optional[int] = None
+    lost_frames: List[int] = []
+
+    while i + 4 <= n:
+        _v_p_rc, pt, length_words = struct.unpack_from("!BBH", data, i)
+        pkt_len = (length_words + 1) * 4
+        if pkt_len < 4 or i + pkt_len > n:
+            break
+        if pt == 206 and pkt_len >= 20 and data[i + 12 : i + 16] == b"CAST":
+            ack_fid, num_loss, delay_ms = struct.unpack_from("!BBH", data, i + 16)
+            last_ack = ack_fid
+            if delay_ms > 0:
+                playout_ms = delay_ms
+            pos = i + 20
+            for _ in range(num_loss):
+                if pos + 4 > i + pkt_len:
+                    break
+                lost_fid, _lost_pid, _mask = struct.unpack_from("!BHB", data, pos)
+                lost_frames.append(lost_fid)
+                pos += 4
+        i += pkt_len
+
+    return last_ack, playout_ms, lost_frames
+
+
+# ---------------------------------------------------------------------------
+# Device Probing & Volume Control
+# ---------------------------------------------------------------------------
+
+def probe_device_status(host: str, port: int, timeout: float = 1.5) -> Dict[str, Any]:
+    sock = None
+    try:
+        sock = open_cast_tls(host, port, timeout=timeout)
+        sock.sendall(
+            encode_cast_message(
+                "sender-probe",
+                "receiver-0",
+                "urn:x-cast:com.google.cast.tp.connection",
+                {"type": "CONNECT"},
+            )
+        )
+        sock.sendall(
+            encode_cast_message(
+                "sender-probe",
+                "receiver-0",
+                "urn:x-cast:com.google.cast.receiver",
+                {"type": "GET_STATUS", "requestId": 1},
+            )
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msg = recv_cast_message(sock)
+            p = msg["payload"]
+            if p.get("type") == "RECEIVER_STATUS":
+                st = p.get("status", {})
+                vol = st.get("volume", {})
+                apps = st.get("applications", [])
+                return {
+                    "online": True,
+                    "volume": round(float(vol.get("level", 0.5)), 3)
+                    if vol.get("level") is not None
+                    else None,
+                    "muted": bool(vol.get("muted", False)),
+                    "active_app": apps[0].get("displayName") if apps else None,
+                    "status_text": apps[0].get("statusText") if apps else None,
+                }
+    except Exception:
+        pass
+    finally:
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return {"online": False, "volume": None, "muted": False, "active_app": None, "status_text": None}
+
+
+def set_device_volume_oneshot(host: str, port: int, level: Optional[float], muted: Optional[bool]) -> bool:
+    sock = None
+    try:
+        sock = open_cast_tls(host, port, timeout=3.0)
+        sock.sendall(
+            encode_cast_message(
+                "sender-vol",
+                "receiver-0",
+                "urn:x-cast:com.google.cast.tp.connection",
+                {"type": "CONNECT"},
+            )
+        )
+        vol_obj: Dict[str, Any] = {}
+        if level is not None:
+            vol_obj["level"] = max(0.0, min(1.0, float(level)))
+        if muted is not None:
+            vol_obj["muted"] = bool(muted)
+        sock.sendall(
+            encode_cast_message(
+                "sender-vol",
+                "receiver-0",
+                "urn:x-cast:com.google.cast.receiver",
+                {"type": "SET_VOLUME", "volume": vol_obj, "requestId": 1},
+            )
+        )
+        time.sleep(0.15)
+        return True
+    except Exception:
+        return False
+    finally:
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Avahi D-Bus Discovery
+# ---------------------------------------------------------------------------
+
+def discover_cast_devices(timeout_ms: int = 1200, probe_volume: bool = True) -> List[Dict[str, Any]]:
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    loop = GLib.MainLoop()
+    browser_path: Optional[str] = None
+    raw_items: List[Tuple[int, int, str, str, str, int]] = []
+
+    def on_signal(_conn, _sender, path, _iface, sig, params):
+        if browser_path is not None and path != browser_path:
+            return
+        if sig == "ItemNew":
+            raw_items.append(params.unpack())
+        elif sig == "AllForNow":
+            loop.quit()
+
+    sub = bus.signal_subscribe(
+        "org.freedesktop.Avahi",
+        "org.freedesktop.Avahi.ServiceBrowser",
+        None,
+        None,
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_signal,
+    )
+
+    try:
+        try:
+            browser_path = bus.call_sync(
+                "org.freedesktop.Avahi",
+                "/",
+                "org.freedesktop.Avahi.Server2",
+                "ServiceBrowserPrepare",
+                GLib.Variant("(iissu)", (-1, -1, "_googlecast._tcp", "", 0)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            ).unpack()[0]
+            bus.call_sync(
+                "org.freedesktop.Avahi",
+                browser_path,
+                "org.freedesktop.Avahi.ServiceBrowser",
+                "Start",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+        except Exception:
+            browser_path = bus.call_sync(
+                "org.freedesktop.Avahi",
+                "/",
+                "org.freedesktop.Avahi.Server",
+                "ServiceBrowserNew",
+                GLib.Variant("(iissu)", (-1, -1, "_googlecast._tcp", "", 0)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            ).unpack()[0]
+
+        GLib.timeout_add(max(300, timeout_ms), loop.quit)
+        loop.run()
+    finally:
+        bus.signal_unsubscribe(sub)
+        if browser_path:
+            try:
+                bus.call_sync(
+                    "org.freedesktop.Avahi",
+                    browser_path,
+                    "org.freedesktop.Avahi.ServiceBrowser",
+                    "Free",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+            except Exception:
+                pass
+
+    devices: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, int]] = set()
+    for iface_idx, proto, name, stype, domain, _flags in raw_items:
+        try:
+            res = bus.call_sync(
+                "org.freedesktop.Avahi",
+                "/",
+                "org.freedesktop.Avahi.Server",
+                "ResolveService",
+                GLib.Variant("(iisssiu)", (iface_idx, proto, name, stype, domain, 0, 0)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            ).unpack()
+        except Exception:
+            continue
+
+        ip = str(res[7])
+        port = int(res[8])
+        if (ip, port) in seen:
+            continue
+        seen.add((ip, port))
+
+        txt = [bytes(entry).decode("utf-8", "replace") for entry in res[9]]
+        kv = dict(t.split("=", 1) for t in txt if "=" in t)
+        ca = int(kv.get("ca", "0") or "0")
+        has_video = bool(ca & 1)
+        has_audio = bool(ca & 4)
+        is_group = bool(ca & 32) or "group" in kv.get("md", "").lower()
+
+        devices.append(
+            {
+                "id": kv.get("id") or f"{ip}:{port}",
+                "name": kv.get("fn") or name,
+                "model": kv.get("md") or "Google Cast",
+                "ip": ip,
+                "port": port,
+                "is_group": is_group,
+                "has_video": has_video,
+                "has_audio": has_audio,
+                "running_status": kv.get("rs") or "",
+                "volume": None,
+                "muted": False,
+                "active_app": None,
+            }
+        )
+
+    if probe_volume and devices:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(devices))) as pool:
+            futs = {pool.submit(probe_device_status, d["ip"], d["port"], 1.3): d for d in devices}
+            for fut, dev in futs.items():
+                try:
+                    st = fut.result()
+                    dev["volume"] = st["volume"]
+                    dev["muted"] = st["muted"]
+                    dev["active_app"] = st["active_app"]
+                except Exception:
+                    pass
+
+    devices.sort(key=lambda d: (0 if d["is_group"] else 1, d["name"].lower()))
+    return devices
+
+
+# ---------------------------------------------------------------------------
+# PipeWire Virtual Sink & Audio Routing
+# ---------------------------------------------------------------------------
+
+class PipeWireRouter:
+    def __init__(self, log_fn):
+        self.log = log_fn
+        self.sink_id: Optional[int] = None
+        self.sink_serial: Optional[int] = None
+        self.prev_default_sink_name: Optional[str] = None
+        self.routed_stream_ids: set[int] = set()
+        self.mode: str = "helium"
+
+    @staticmethod
+    def _pw_dump() -> List[Dict[str, Any]]:
+        out = subprocess.check_output(["pw-dump"], text=True, timeout=5)
+        return json.loads(out)
+
+    @staticmethod
+    def _get_default_sink_name() -> Optional[str]:
+        try:
+            out = subprocess.check_output(["pw-metadata", "-n", "default"], text=True, timeout=4)
+            for line in out.splitlines():
+                if "key:'default.audio.sink'" in line and "value:'" in line:
+                    start = line.index("value:'") + len("value:'")
+                    end = line.index("'", start)
+                    obj = json.loads(line[start:end])
+                    return obj.get("name")
+        except Exception:
+            pass
+        return None
+
+    def cleanup_stale_sinks(self) -> None:
+        try:
+            for obj in self._pw_dump():
+                props = obj.get("info", {}).get("props", {})
+                if props.get("node.name") == SINK_NAME:
+                    subprocess.run(
+                        ["pw-cli", "destroy", str(obj["id"])],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+        except Exception:
+            pass
+
+    def create_sink(self, device_name: str, mode: str) -> Tuple[int, int]:
+        self.cleanup_stale_sinks()
+        self.mode = mode
+        self.routed_stream_ids.clear()
+        self.prev_default_sink_name = self._get_default_sink_name()
+
+        safe_desc = f"Google Cast: {device_name}".replace('"', "'")
+        args_str = (
+            f'{{ factory.name=support.null-audio-sink '
+            f'node.name={SINK_NAME} '
+            f'node.description="{safe_desc}" '
+            f'media.class=Audio/Sink '
+            f'object.linger=true '
+            f'audio.position=[FL,FR] }}'
+        )
+        subprocess.check_output(["pw-cli", "create-node", "adapter", args_str], text=True, timeout=5)
+
+        for _ in range(15):
+            objs = self._pw_dump()
+            for obj in objs:
+                props = obj.get("info", {}).get("props", {})
+                if props.get("node.name") == SINK_NAME:
+                    self.sink_id = int(obj["id"])
+                    self.sink_serial = int(props["object.serial"])
+                    self.log(f"PipeWire-Sink erstellt (id={self.sink_id}, modus={mode})")
+                    self.apply_routing()
+                    return self.sink_id, self.sink_serial
+            time.sleep(0.1)
+
+        raise RuntimeError("PipeWire null-audio-sink konnte nicht erstellt werden")
+
+    def apply_routing(self) -> int:
+        if self.sink_id is None or self.sink_serial is None:
+            return 0
+
+        if self.mode == "system":
+            subprocess.run(
+                ["wpctl", "set-default", str(self.sink_id)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return 1
+
+        routed_now = 0
+        try:
+            objs = self._pw_dump()
+            for obj in objs:
+                props = obj.get("info", {}).get("props", {})
+                if props.get("media.class") != "Stream/Output/Audio":
+                    continue
+                app_name = (props.get("application.name") or "").lower()
+                node_name = (props.get("node.name") or "").lower()
+                if "helium" in app_name or "helium" in node_name:
+                    sid = int(obj["id"])
+                    if sid not in self.routed_stream_ids:
+                        subprocess.run(
+                            ["pw-metadata", "-n", "default", str(sid), "target.object", str(self.sink_serial)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+                        self.routed_stream_ids.add(sid)
+                        self.log(f"Helium-Audiostream #{sid} -> Google Cast umgeleitet")
+                    routed_now += 1
+        except Exception as exc:
+            self.log(f"Warnung bei Stream-Routing: {exc}")
+        return routed_now
+
+    def restore_and_destroy(self) -> None:
+        for sid in list(self.routed_stream_ids):
+            subprocess.run(
+                ["pw-metadata", "-n", "default", "-d", str(sid), "target.object"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        self.routed_stream_ids.clear()
+
+        if self.mode == "system" and self.prev_default_sink_name:
+            try:
+                for obj in self._pw_dump():
+                    props = obj.get("info", {}).get("props", {})
+                    if props.get("node.name") == self.prev_default_sink_name:
+                        subprocess.run(
+                            ["wpctl", "set-default", str(obj["id"])],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+                        break
+            except Exception:
+                pass
+
+        if self.sink_id is not None:
+            subprocess.run(
+                ["pw-cli", "destroy", str(self.sink_id)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            self.log(f"PipeWire-Sink #{self.sink_id} entfernt, Laptop-Audio wiederhergestellt")
+        self.sink_id = None
+        self.sink_serial = None
+        self.prev_default_sink_name = None
+
+
+# ---------------------------------------------------------------------------
+# Active Cast Session Manager (UDP Cast Streaming 85CDB22F + HTTP Fallback)
+# ---------------------------------------------------------------------------
+
+class CastController:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.logs: Deque[str] = collections.deque(maxlen=60)
+        self.pw = PipeWireRouter(self.log)
+
+        self.state: str = "IDLE"
+        self.error: Optional[str] = None
+        self.device: Optional[Dict[str, Any]] = None
+        self.mode: str = "helium"
+        self.transport: str = "udp_opus"
+        self.target_delay_ms: int = 80
+        self.receiver_delay_ms: Optional[int] = None
+        self.volume: Optional[float] = None
+        self.muted: bool = False
+        self.bytes_sent: int = 0
+        self.frames_sent: int = 0
+        self.acks_received: int = 0
+        self.retransmits: int = 0
+        self.routed_streams: int = 0
+
+        self._gen: int = 0
+        self._stop_event = threading.Event()
+        self._cast_sock: Optional[ssl.SSLSocket] = None
+        self._cast_send_lock = threading.Lock()
+        self._session_id: Optional[str] = None
+        self._transport_id: Optional[str] = None
+        self._req_id: int = 1
+        self._udp_sock: Optional[socket.socket] = None
+        self._gst_pipe: Optional[Gst.Element] = None
+        self._httpd: Optional[http.server.ThreadingHTTPServer] = None
+        self._gst_procs: set[subprocess.Popen] = set()
+
+        self.pw.cleanup_stale_sinks()
+
+    def log(self, message: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        entry = f"[{ts}] {message}"
+        self.logs.append(entry)
+        print(entry, flush=True)
+
+    def _next_req_id(self) -> int:
+        self._req_id += 1
+        return self._req_id
+
+    def _send_cast(self, dst: str, ns: str, payload: Dict[str, Any]) -> None:
+        with self._cast_send_lock:
+            if self._cast_sock:
+                self._cast_sock.sendall(encode_cast_message("sender-0", dst, ns, payload))
+
+    @staticmethod
+    def _local_ip_for(target_host: str, target_port: int) -> str:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((target_host, target_port))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+
+    def _launch_app(self, sock: ssl.SSLSocket, app_id: str, timeout: float = 9.0) -> Tuple[Optional[str], Optional[str]]:
+        self._send_cast("receiver-0", "urn:x-cast:com.google.cast.tp.connection", {"type": "CONNECT"})
+        self._send_cast(
+            "receiver-0",
+            "urn:x-cast:com.google.cast.receiver",
+            {"type": "LAUNCH", "appId": app_id, "requestId": self._next_req_id()},
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                msg = recv_cast_message(sock)
+            except socket.timeout:
+                continue
+            p = msg["payload"]
+            ptype = p.get("type")
+            if ptype == "PING":
+                self._send_cast("receiver-0", "urn:x-cast:com.google.cast.tp.heartbeat", {"type": "PONG"})
+            elif ptype == "LAUNCH_ERROR":
+                self.log(f"LAUNCH_ERROR für {app_id}: {p.get('reason')}")
+                return None, None
+            elif ptype == "RECEIVER_STATUS":
+                st = p.get("status", {})
+                vol = st.get("volume", {})
+                if vol.get("level") is not None:
+                    self.volume = round(float(vol["level"]), 3)
+                if "muted" in vol:
+                    self.muted = bool(vol["muted"])
+                for app in st.get("applications", []):
+                    if app.get("appId") == app_id:
+                        return app["transportId"], app["sessionId"]
+        return None, None
+
+    def _build_low_latency_opus_pipeline(self) -> Tuple[Gst.Element, Gst.Element]:
+        """Build 10 ms restricted-lowdelay Opus GStreamer pipeline from PipeWire null-sink."""
+        # pulsesrc with 5ms/10ms buffer hits exact 10ms framing cadence on PipeWire-Pulse
+        candidates = [
+            (
+                "pulsesrc (5ms)",
+                f"pulsesrc device={SINK_NAME}.monitor buffer-time=10000 latency-time=5000 "
+                f"! audio/x-raw,format=S16LE,rate={OPUS_SAMPLE_RATE},channels=2 "
+                f"! opusenc bitrate={OPUS_BITRATE} bandwidth=fullband complexity=10 frame-size={OPUS_FRAME_MS} audio-type=restricted-lowdelay "
+                f"! appsink name=sink emit-signals=false sync=false max-buffers=4 drop=true",
+            ),
+            (
+                "pipewiresrc",
+                f'pipewiresrc target-object={SINK_NAME} stream-properties="p,stream.capture.sink=true" '
+                f"! audio/x-raw,format=S16LE,rate={OPUS_SAMPLE_RATE},channels=2 "
+                f"! queue max-size-time=30000000 leaky=downstream "
+                f"! opusenc bitrate={OPUS_BITRATE} bandwidth=fullband complexity=10 frame-size={OPUS_FRAME_MS} audio-type=restricted-lowdelay "
+                f"! appsink name=sink emit-signals=false sync=false max-buffers=4 drop=true",
+            ),
+        ]
+        last_err: Optional[Exception] = None
+        for label, desc in candidates:
+            try:
+                pipe = Gst.parse_launch(desc)
+                appsink = pipe.get_by_name("sink")
+                ret = pipe.set_state(Gst.State.PLAYING)
+                if ret == Gst.StateChangeReturn.FAILURE:
+                    pipe.set_state(Gst.State.NULL)
+                    continue
+                # Verify first frame arrives quickly
+                sample = appsink.emit("try-pull-sample", 600_000_000)
+                if sample is not None:
+                    self.log(f"Audio-Capture aktiv via {label} ({OPUS_FRAME_MS}ms Opus Low-Delay)")
+                    return pipe, appsink
+                pipe.set_state(Gst.State.NULL)
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"GStreamer Audio-Capture konnte nicht gestartet werden: {last_err}")
+
+    def _start_udp_cast_streaming(
+        self, gen: int, stop_ev: threading.Event, sock: ssl.SSLSocket, ip: str, name: str, latency_ms: int
+    ) -> bool:
+        """Negotiate 85CDB22F OFFER/ANSWER and start UDP RTP/Opus sender."""
+        tid, sid = self._launch_app(sock, CAST_STREAMING_AUDIO_APP_ID, timeout=8.0)
+        if not tid or not sid:
+            return False
+
+        self._transport_id = tid
+        self._session_id = sid
+        aes_key = os.urandom(16)
+        iv_mask = os.urandom(16)
+
+        self._send_cast(tid, "urn:x-cast:com.google.cast.tp.connection", {"type": "CONNECT"})
+        self._send_cast(
+            tid,
+            "urn:x-cast:com.google.cast.webrtc",
+            {
+                "type": "OFFER",
+                "seqNum": 1,
+                "offer": {
+                    "castMode": "mirroring",
+                    "receiverGetStatus": True,
+                    "supportedStreams": [
+                        {
+                            "index": 0,
+                            "type": "audio_source",
+                            "codecName": "opus",
+                            "rtpProfile": "cast",
+                            "rtpPayloadType": RTP_PAYLOAD_TYPE_OPUS,
+                            "ssrc": SENDER_SSRC,
+                            "targetDelay": latency_ms,
+                            "aesKey": aes_key.hex(),
+                            "aesIvMask": iv_mask.hex(),
+                            "timeBase": f"1/{OPUS_SAMPLE_RATE}",
+                            "sampleRate": OPUS_SAMPLE_RATE,
+                            "channels": 2,
+                            "bitRate": OPUS_BITRATE,
+                        }
+                    ],
+                },
+            },
+        )
+
+        udp_port: Optional[int] = None
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and udp_port is None:
+            try:
+                msg = recv_cast_message(sock)
+            except socket.timeout:
+                continue
+            p = msg["payload"]
+            if p.get("type") == "PING":
+                self._send_cast("receiver-0", "urn:x-cast:com.google.cast.tp.heartbeat", {"type": "PONG"})
+            elif msg["ns"] == "urn:x-cast:com.google.cast.webrtc" and p.get("type") == "ANSWER":
+                if p.get("result") != "ok":
+                    self.log(f"85CDB22F ANSWER abgelehnt: {p}")
+                    return False
+                udp_port = int(p["answer"]["udpPort"])
+
+        if udp_port is None:
+            self.log("Keine UDP-Antwort von 85CDB22F erhalten")
+            return False
+
+        pipe, appsink = self._build_low_latency_opus_pipeline()
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("0.0.0.0", 0))
+        udp.setblocking(False)
+
+        self._gst_pipe = pipe
+        self._udp_sock = udp
+        self.transport = "udp_opus"
+        self.target_delay_ms = latency_ms
+        self.receiver_delay_ms = latency_ms
+        self.state = "PLAYING"
+        self.log(f"Ultra-Low-Latency Cast aktiv auf {name} (UDP {ip}:{udp_port}, Ziel={latency_ms}ms)")
+
+        threading.Thread(
+            target=self._udp_sender_loop,
+            args=(gen, stop_ev, udp, (ip, udp_port), aes_key, iv_mask, pipe, appsink),
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._cast_control_loop,
+            args=(gen, stop_ev, sock, sid, True),
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._routing_watcher_loop,
+            args=(gen, stop_ev),
+            daemon=True,
+        ).start()
+        return True
+
+    def _udp_sender_loop(
+        self,
+        gen: int,
+        stop_ev: threading.Event,
+        udp: socket.socket,
+        target_addr: Tuple[str, int],
+        aes_key: bytes,
+        iv_mask: bytes,
+        pipe: Gst.Element,
+        appsink: Gst.Element,
+    ) -> None:
+        seq = int.from_bytes(os.urandom(2), "big")
+        frame_id = 0
+        rtp_ts = 0
+        pkt_count = 0
+        octet_count = 0
+        last_sr = 0.0
+        recent_packets: Dict[int, bytes] = {}
+
+        try:
+            while not stop_ev.is_set() and gen == self._gen:
+                sample = appsink.emit("try-pull-sample", 60_000_000)
+                if sample is not None:
+                    buf = sample.get_buffer()
+                    ok, info = buf.map(Gst.MapFlags.READ)
+                    if ok:
+                        raw_opus = bytes(info.data)
+                        buf.unmap(info)
+                        encrypted = encrypt_cast_frame(aes_key, iv_mask, frame_id, raw_opus)
+                        pkt = build_cast_rtp_packet(
+                            RTP_PAYLOAD_TYPE_OPUS, seq, rtp_ts, SENDER_SSRC, frame_id, encrypted
+                        )
+                        try:
+                            udp.sendto(pkt, target_addr)
+                        except OSError:
+                            pass
+                        recent_packets[frame_id & 0xFF] = pkt
+                        if len(recent_packets) > 96:
+                            oldest = (frame_id - 96) & 0xFF
+                            recent_packets.pop(oldest, None)
+
+                        seq = (seq + 1) & 0xFFFF
+                        frame_id += 1
+                        rtp_ts = (rtp_ts + OPUS_SAMPLES_PER_FRAME) & 0xFFFFFFFF
+                        pkt_count += 1
+                        octet_count += len(encrypted)
+                        self.frames_sent = pkt_count
+                        self.bytes_sent = octet_count
+
+                        now = time.monotonic()
+                        if now - last_sr >= 0.35:
+                            try:
+                                udp.sendto(
+                                    build_rtcp_sr(SENDER_SSRC, rtp_ts, pkt_count, octet_count),
+                                    target_addr,
+                                )
+                            except OSError:
+                                pass
+                            last_sr = now
+
+                # Drain RTCP feedback from receiver (update real playout delay & retransmit NACKs)
+                while True:
+                    try:
+                        rx, _addr = udp.recvfrom(2048)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                    ack_fid, delay_ms, lost_fids = parse_rtcp_cast_feedback(rx)
+                    if ack_fid is not None:
+                        self.acks_received += 1
+                        if delay_ms is not None:
+                            self.receiver_delay_ms = delay_ms
+                    for lfid in lost_fids:
+                        rpkt = recent_packets.get(lfid)
+                        if rpkt:
+                            try:
+                                udp.sendto(rpkt, target_addr)
+                                self.retransmits += 1
+                            except OSError:
+                                pass
+        finally:
+            try:
+                pipe.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            try:
+                udp.close()
+            except Exception:
+                pass
+
+    def _start_http_fallback(
+        self, gen: int, stop_ev: threading.Event, sock: ssl.SSLSocket, ip: str, port: int, name: str
+    ) -> None:
+        """Fallback to CC1AD845 HTTP WAV streaming if 85CDB22F is unsupported."""
+        tid, sid = self._launch_app(sock, DEFAULT_MEDIA_RECEIVER_APP_ID, timeout=9.0)
+        if not tid or not sid:
+            raise RuntimeError(f"Weder 85CDB22F noch CC1AD845 auf {name} startbar")
+
+        self._transport_id = tid
+        self._session_id = sid
+        self.transport = "http_wav"
+        local_ip = self._local_ip_for(ip, port)
+        controller = self
+
+        wav_hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 0xFFFFFFFF, b"WAVE",
+            b"fmt ", 16, 1, 2, 48000, 192000, 4, 16,
+            b"data", 0xFFFFFFFF,
+        )
+
+        class WAVHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a): pass
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.end_headers()
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(wav_hdr)
+                self.wfile.flush()
+                gst = subprocess.Popen(
+                    [
+                        "gst-launch-1.0", "-q",
+                        "pulsesrc", f"device={SINK_NAME}.monitor", "buffer-time=10000", "latency-time=5000",
+                        "!", "audio/x-raw,format=S16LE,rate=48000,channels=2",
+                        "!", "fdsink", "fd=1",
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+                controller._gst_procs.add(gst)
+                try:
+                    assert gst.stdout is not None
+                    while not stop_ev.is_set() and gen == controller._gen:
+                        c = gst.stdout.read(2048)
+                        if not c:
+                            break
+                        self.wfile.write(c)
+                        self.wfile.flush()
+                        controller.bytes_sent += len(c)
+                except OSError:
+                    pass
+                finally:
+                    controller._gst_procs.discard(gst)
+                    try:
+                        gst.terminate()
+                        gst.wait(timeout=2)
+                    except Exception:
+                        gst.kill()
+
+        httpd = http.server.ThreadingHTTPServer(("0.0.0.0", 0), WAVHandler)
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        http_port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        stream_url = f"http://{local_ip}:{http_port}/stream.wav?s={uuid.uuid4().hex[:8]}"
+
+        self._send_cast(tid, "urn:x-cast:com.google.cast.tp.connection", {"type": "CONNECT"})
+        self._send_cast(
+            tid,
+            "urn:x-cast:com.google.cast.media",
+            {
+                "type": "LOAD",
+                "requestId": self._next_req_id(),
+                "autoplay": True,
+                "media": {
+                    "contentId": stream_url,
+                    "streamType": "LIVE",
+                    "contentType": "audio/wav",
+                    "metadata": {"metadataType": 0, "title": "Helium Audio"},
+                },
+            },
+        )
+        self.state = "BUFFERING"
+        self.log(f"HTTP-WAV-Fallback gestartet auf {name}")
+        threading.Thread(target=self._cast_control_loop, args=(gen, stop_ev, sock, sid, False), daemon=True).start()
+        threading.Thread(target=self._routing_watcher_loop, args=(gen, stop_ev), daemon=True).start()
+
+    def start_cast(
+        self,
+        ip: str,
+        port: int,
+        name: str,
+        mode: str = "helium",
+        model: str = "",
+        is_group: bool = False,
+        latency_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        with self.lock:
+            self.stop_cast(quiet=True)
+
+            self._gen += 1
+            gen = self._gen
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            self.state = "CONNECTING"
+            self.error = None
+            self.mode = mode if mode in ("helium", "system") else "helium"
+
+            # Smart low-latency default: 60ms single speaker, 80ms multizone group
+            if latency_ms is None:
+                req_latency = 80 if is_group else 60
+            else:
+                req_latency = max(40, min(600, int(latency_ms)))
+            self.target_delay_ms = req_latency
+            self.receiver_delay_ms = None
+
+            self.device = {
+                "ip": ip,
+                "port": int(port),
+                "name": name,
+                "model": model,
+                "is_group": bool(is_group),
+            }
+            self.bytes_sent = 0
+            self.frames_sent = 0
+            self.acks_received = 0
+            self.retransmits = 0
+            self.routed_streams = 0
+            self._session_id = None
+            self._transport_id = None
+
+            try:
+                self.pw.create_sink(name, self.mode)
+                self.routed_streams = self.pw.apply_routing()
+                self.log(f"Verbinde mit {name} ({ip}:{port}, Ziel-Latenz={req_latency}ms)…")
+
+                sock = open_cast_tls(ip, int(port), timeout=6.0)
+                sock.settimeout(2.0)
+                self._cast_sock = sock
+
+                ok = self._start_udp_cast_streaming(gen, stop_ev, sock, ip, name, req_latency)
+                if not ok:
+                    self.log("Wechsle auf HTTP-WAV-Fallback (CC1AD845)…")
+                    self._start_http_fallback(gen, stop_ev, sock, ip, int(port), name)
+
+                return self.get_status()
+            except Exception as exc:
+                err_msg = str(exc)
+                self.log(f"FEHLER beim Verbinden mit {name}: {err_msg}")
+                self.stop_cast(quiet=True, expected_gen=gen)
+                self.state = "ERROR"
+                self.error = err_msg
+                return self.get_status()
+
+    def _routing_watcher_loop(self, gen: int, stop_ev: threading.Event) -> None:
+        while not stop_ev.is_set() and gen == self._gen:
+            if self.mode == "helium":
+                self.routed_streams = self.pw.apply_routing()
+            stop_ev.wait(1.0)
+
+    def _cast_control_loop(
+        self, gen: int, stop_ev: threading.Event, sock: ssl.SSLSocket, session_id: Optional[str], is_udp: bool
+    ) -> None:
+        last_ping = time.monotonic()
+        while not stop_ev.is_set() and gen == self._gen:
+            now = time.monotonic()
+            if now - last_ping >= 5.0:
+                try:
+                    self._send_cast("receiver-0", "urn:x-cast:com.google.cast.tp.heartbeat", {"type": "PING"})
+                    last_ping = now
+                except Exception as exc:
+                    if not stop_ev.is_set() and gen == self._gen:
+                        self.log(f"Heartbeat fehlgeschlagen: {exc}")
+                    break
+
+            try:
+                msg = recv_cast_message(sock)
+            except socket.timeout:
+                continue
+            except Exception as exc:
+                if not stop_ev.is_set() and gen == self._gen:
+                    self.log(f"Cast-Verbindung getrennt: {exc}")
+                break
+
+            if stop_ev.is_set() or gen != self._gen:
+                break
+
+            p = msg["payload"]
+            ptype = p.get("type")
+            if ptype == "PING":
+                try:
+                    self._send_cast("receiver-0", "urn:x-cast:com.google.cast.tp.heartbeat", {"type": "PONG"})
+                except Exception:
+                    break
+            elif ptype == "RECEIVER_STATUS":
+                st = p.get("status", {})
+                vol = st.get("volume", {})
+                if vol.get("level") is not None:
+                    self.volume = round(float(vol["level"]), 3)
+                if "muted" in vol:
+                    self.muted = bool(vol["muted"])
+                apps = st.get("applications", [])
+                still_ours = any(a.get("sessionId") == session_id for a in apps)
+                if session_id and not still_ours:
+                    self.log("Cast-Session wurde extern auf dem Lautsprecher beendet")
+                    break
+            elif not is_udp and ptype == "MEDIA_STATUS":
+                for st in p.get("status", []):
+                    ps = st.get("playerState")
+                    if ps in ("PLAYING", "BUFFERING", "PAUSED"):
+                        self.state = ps
+            elif not is_udp and ptype == "LOAD_FAILED":
+                self.error = "Lautsprecher konnte den Audio-Stream nicht laden"
+                self.log(self.error)
+                break
+
+        if not stop_ev.is_set() and gen == self._gen:
+            threading.Thread(
+                target=self.stop_cast, kwargs={"quiet": False, "expected_gen": gen}, daemon=True
+            ).start()
+
+    def set_volume(self, ip: Optional[str], port: Optional[int], level: Optional[float], muted: Optional[bool]) -> bool:
+        with self.lock:
+            if (
+                self._cast_sock
+                and self.device
+                and (ip is None or (ip == self.device["ip"] and int(port or self.device["port"]) == self.device["port"]))
+            ):
+                vol_obj: Dict[str, Any] = {}
+                if level is not None:
+                    level = max(0.0, min(1.0, float(level)))
+                    vol_obj["level"] = level
+                    self.volume = round(level, 3)
+                if muted is not None:
+                    vol_obj["muted"] = bool(muted)
+                    self.muted = bool(muted)
+                try:
+                    self._send_cast(
+                        "receiver-0",
+                        "urn:x-cast:com.google.cast.receiver",
+                        {"type": "SET_VOLUME", "volume": vol_obj, "requestId": self._next_req_id()},
+                    )
+                    return True
+                except Exception:
+                    return False
+
+        if ip and port:
+            return set_device_volume_oneshot(ip, int(port), level, muted)
+        return False
+
+    def stop_cast(self, quiet: bool = False, expected_gen: Optional[int] = None) -> Dict[str, Any]:
+        with self.lock:
+            if expected_gen is not None and expected_gen != self._gen:
+                return self.get_status()
+            was_active = self.device is not None or self.state != "IDLE"
+            self._stop_event.set()
+
+            if self._gst_pipe is not None:
+                try:
+                    self._gst_pipe.set_state(Gst.State.NULL)
+                except Exception:
+                    pass
+                self._gst_pipe = None
+
+            if self._udp_sock is not None:
+                try:
+                    self._udp_sock.close()
+                except Exception:
+                    pass
+                self._udp_sock = None
+
+            if self._cast_sock and self._session_id:
+                try:
+                    self._send_cast(
+                        "receiver-0",
+                        "urn:x-cast:com.google.cast.receiver",
+                        {"type": "STOP", "sessionId": self._session_id, "requestId": self._next_req_id()},
+                    )
+                    time.sleep(0.12)
+                except Exception:
+                    pass
+
+            if self._cast_sock:
+                try:
+                    self._cast_sock.close()
+                except Exception:
+                    pass
+                self._cast_sock = None
+
+            for proc in list(self._gst_procs):
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            self._gst_procs.clear()
+
+            if self._httpd:
+                try:
+                    self._httpd.shutdown()
+                    self._httpd.server_close()
+                except Exception:
+                    pass
+                self._httpd = None
+
+            self.pw.restore_and_destroy()
+
+            if was_active and not quiet:
+                self.log("Casting gestoppt")
+
+            self.state = "IDLE"
+            self.device = None
+            self._session_id = None
+            self._transport_id = None
+            self.receiver_delay_ms = None
+            self.bytes_sent = 0
+            self.frames_sent = 0
+            self.acks_received = 0
+            self.retransmits = 0
+            self.routed_streams = 0
+            return self.get_status()
+
+    def get_status(self) -> Dict[str, Any]:
+        return {
+            "state": self.state,
+            "casting": self.state in ("CONNECTING", "BUFFERING", "PLAYING", "PAUSED"),
+            "device": self.device,
+            "mode": self.mode,
+            "transport": self.transport,
+            "target_delay_ms": self.target_delay_ms,
+            "receiver_delay_ms": self.receiver_delay_ms,
+            "volume": self.volume,
+            "muted": self.muted,
+            "bytes_sent": self.bytes_sent,
+            "frames_sent": self.frames_sent,
+            "acks_received": self.acks_received,
+            "retransmits": self.retransmits,
+            "routed_streams": self.routed_streams,
+            "error": self.error,
+            "logs": list(self.logs),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Local Control HTTP Server (127.0.0.1:18475)
+# ---------------------------------------------------------------------------
+
+CONTROLLER = CastController()
+
+
+class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        pass
+
+    def _send_cors(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _send_json(self, code: int, obj: Any) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self._send_cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(min(length, 65536))
+        return json.loads(raw.decode("utf-8"))
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self._send_cors()
+        self.end_headers()
+
+    def do_HEAD(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/", "/index.html") and UI_HTML_PATH.is_file():
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            if UI_HTML_PATH.is_file():
+                body = UI_HTML_PATH.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._send_json(404, {"error": "ui.html not found"})
+            return
+
+        if parsed.path == "/api/status":
+            self._send_json(200, CONTROLLER.get_status())
+            return
+
+        if parsed.path == "/api/devices":
+            qs = urllib.parse.parse_qs(parsed.query)
+            probe = qs.get("probe", ["1"])[0] != "0"
+            try:
+                devices = discover_cast_devices(timeout_ms=1100, probe_volume=probe)
+                self._send_json(200, {"devices": devices})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc), "devices": []})
+            return
+
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        try:
+            body = self._read_json()
+        except Exception as exc:
+            self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+            return
+
+        if parsed.path == "/api/cast":
+            ip = body.get("ip")
+            port = body.get("port")
+            name = body.get("name") or ip
+            mode = body.get("mode") or "helium"
+            latency_ms = body.get("latency_ms")
+            if not ip or not port:
+                self._send_json(400, {"error": "ip and port required"})
+                return
+            status = CONTROLLER.start_cast(
+                ip=str(ip),
+                port=int(port),
+                name=str(name),
+                mode=str(mode),
+                model=str(body.get("model") or ""),
+                is_group=bool(body.get("is_group", False)),
+                latency_ms=int(latency_ms) if latency_ms is not None else None,
+            )
+            code = 200 if status["casting"] else 502
+            self._send_json(code, status)
+            return
+
+        if parsed.path == "/api/stop":
+            status = CONTROLLER.stop_cast()
+            self._send_json(200, status)
+            return
+
+        if parsed.path == "/api/volume":
+            ok = CONTROLLER.set_volume(
+                ip=body.get("ip"),
+                port=body.get("port"),
+                level=body.get("level"),
+                muted=body.get("muted"),
+            )
+            self._send_json(200 if ok else 502, {"ok": ok, "status": CONTROLLER.get_status()})
+            return
+
+        self._send_json(404, {"error": "not found"})
+
+
+def main() -> int:
+    def _shutdown(*_args: Any) -> None:
+        CONTROLLER.stop_cast(quiet=True)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    atexit.register(lambda: CONTROLLER.stop_cast(quiet=True))
+
+    class ReuseThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = ReuseThreadingHTTPServer((API_HOST, API_PORT), ControlAPIHandler)
+    CONTROLLER.log(f"Helium Cast Daemon (UDP Low-Latency Opus) läuft auf http://{API_HOST}:{API_PORT}")
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

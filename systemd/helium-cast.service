@@ -1,0 +1,12 @@
+[Unit]
+Description=Helium Google Cast Audio Daemon (PipeWire -> Cast v2 UDP Opus)
+After=pipewire.service wireplumber.service avahi-daemon.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/helium-cast/cast_daemon.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
