@@ -39,13 +39,17 @@ def main() -> int:
     p_start = sub.add_parser("start", help="Audio-Casting zu einem Gerät/einer Gruppe starten")
     p_start.add_argument("device", help="Gerätename (z. B. Living Room, All Speakers) oder IP")
     p_start.add_argument("--system", action="store_true", help="Gesamten PC-Ton statt nur Helium casten")
-    p_start.add_argument("--latency", type=int, default=None, help="Ziel-Latenz in ms (40-600, Standard: 60 Einzel / 80 Gruppe)")
+    p_start.add_argument("--latency", type=int, default=None, help="Ziel-Puffer in ms (10-600, Standard: 20 Einzel / 40 Gruppe)")
+    p_start.add_argument("--sync", type=int, default=None, help="PipeWire Video-Sync Offset in ms (0-600)")
 
     sub.add_parser("stop", help="Aktives Casting stoppen")
     sub.add_parser("status", help="Aktuellen Cast-Status & Telemetrie anzeigen")
 
     p_vol = sub.add_parser("volume", help="Lautstärke (0-100) setzen")
     p_vol.add_argument("percent", type=int)
+
+    p_sync = sub.add_parser("sync", help="Video-Sync (PipeWire ProcessLatency in ms) live setzen")
+    p_sync.add_argument("ms", type=int)
 
     args = parser.parse_args()
 
@@ -81,6 +85,8 @@ def main() -> int:
         }
         if args.latency is not None:
             payload["latency_ms"] = args.latency
+        if args.sync is not None:
+            payload["av_sync_ms"] = args.sync
         st = api("POST", "/api/cast", payload)
         if st.get("casting"):
             print(f"Verbunden mit {match['name']} ({mode}, {st['transport']}, Ziel={st['target_delay_ms']}ms) – Status: {st['state']}")
@@ -99,6 +105,11 @@ def main() -> int:
         print("OK" if res.get("ok") else "Fehlgeschlagen")
         return 0 if res.get("ok") else 1
 
+    if args.cmd == "sync":
+        res = api("POST", "/api/sync", {"av_sync_ms": args.ms})
+        print(f"Video-Sync: {res['status']['av_sync_ms']} ms" if res.get("ok") else "Fehlgeschlagen")
+        return 0 if res.get("ok") else 1
+
     if args.cmd == "status":
         st = api("GET", "/api/status")
         dev = st.get("device")
@@ -109,7 +120,8 @@ def main() -> int:
             )
             if st.get("transport") == "udp_opus":
                 print(
-                    f"Latenz: {st.get('receiver_delay_ms')} ms (Ziel {st.get('target_delay_ms')} ms) "
+                    f"Puffer: {st.get('receiver_delay_ms')} ms (Ziel {st.get('target_delay_ms')} ms) "
+                    f"| Video-Sync: {st.get('av_sync_ms')} ms "
                     f"| Frames: {st['frames_sent']} | ACKs: {st['acks_received']} | Retries: {st['retransmits']} "
                     f"| Routed Helium-Streams: {st['routed_streams']}"
                 )

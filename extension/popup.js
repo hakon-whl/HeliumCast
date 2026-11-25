@@ -1,10 +1,12 @@
 const API = "http://127.0.0.1:18475";
 
 let selectedMode = localStorage.getItem("helium_cast_mode") || "helium";
-let selectedLatency = Number(localStorage.getItem("helium_cast_latency") || 60);
+let selectedLatency = Number(localStorage.getItem("helium_cast_latency") || 20);
+let selectedSync = Number(localStorage.getItem("helium_cast_sync") || 150);
 let currentStatus = null;
 let devices = [];
 let volTimer = null;
+let syncTimer = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -35,21 +37,44 @@ function setMode(m, persist = true) {
 }
 
 function setLatency(ms, reconnect = true) {
-  selectedLatency = [60, 120, 220].includes(ms) ? ms : 60;
+  selectedLatency = [20, 40, 100].includes(ms) ? ms : 20;
   localStorage.setItem("helium_cast_latency", String(selectedLatency));
-  $("lat60").classList.toggle("active", selectedLatency === 60);
-  $("lat120").classList.toggle("active", selectedLatency === 120);
-  $("lat220").classList.toggle("active", selectedLatency === 220);
+  $("lat20").classList.toggle("active", selectedLatency === 20);
+  $("lat40").classList.toggle("active", selectedLatency === 40);
+  $("lat100").classList.toggle("active", selectedLatency === 100);
   if (reconnect && currentStatus && currentStatus.casting && currentStatus.device) {
     startCast(currentStatus.device);
   }
 }
 
+function setSyncUI(ms) {
+  selectedSync = Math.max(0, Math.min(450, Number(ms) || 0));
+  $("syncSlider").value = selectedSync;
+  $("syncMs").textContent = `${selectedSync}ms`;
+}
+
 $("modeHelium").addEventListener("click", () => setMode("helium"));
 $("modeSystem").addEventListener("click", () => setMode("system"));
-$("lat60").addEventListener("click", () => setLatency(60));
-$("lat120").addEventListener("click", () => setLatency(120));
-$("lat220").addEventListener("click", () => setLatency(220));
+$("lat20").addEventListener("click", () => setLatency(20));
+$("lat40").addEventListener("click", () => setLatency(40));
+$("lat100").addEventListener("click", () => setLatency(100));
+
+$("syncSlider").addEventListener("input", (e) => {
+  const ms = Number(e.target.value);
+  setSyncUI(ms);
+  localStorage.setItem("helium_cast_sync", String(ms));
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(async () => {
+    syncTimer = null;
+    if (currentStatus && currentStatus.casting) {
+      await fetch(`${API}/api/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ av_sync_ms: ms }),
+      });
+    }
+  }, 80);
+});
 
 $("settingsBtn").addEventListener("click", () => {
   const open = $("settingsDrawer").classList.toggle("open");
@@ -230,6 +255,7 @@ async function startCast(d) {
         is_group: !!d.is_group,
         mode: selectedMode,
         latency_ms: selectedLatency,
+        av_sync_ms: selectedSync,
       }),
     });
     renderStatus(await r.json());
@@ -283,6 +309,7 @@ $("muteBtn").addEventListener("click", async () => {
 
 setMode(selectedMode, false);
 setLatency(selectedLatency, false);
+setSyncUI(selectedSync);
 fetchStatus();
 fetchDevices();
 setInterval(fetchStatus, 1000);

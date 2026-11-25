@@ -46,9 +46,9 @@ CAST_STREAMING_AUDIO_APP_ID = "85CDB22F"
 DEFAULT_MEDIA_RECEIVER_APP_ID = "CC1AD845"
 UI_HTML_PATH = Path(__file__).with_name("ui.html")
 
-OPUS_FRAME_MS = 10
+OPUS_FRAME_MS = 5
 OPUS_SAMPLE_RATE = 48000
-OPUS_SAMPLES_PER_FRAME = OPUS_SAMPLE_RATE * OPUS_FRAME_MS // 1000  # 480
+OPUS_SAMPLES_PER_FRAME = OPUS_SAMPLE_RATE * OPUS_FRAME_MS // 1000  # 240
 OPUS_BITRATE = 256000
 RTP_PAYLOAD_TYPE_OPUS = 127
 SENDER_SSRC = 1
@@ -500,6 +500,8 @@ class PipeWireRouter:
         self.prev_default_sink_name: Optional[str] = None
         self.routed_stream_ids: set[int] = set()
         self.mode: str = "helium"
+        self.av_sync_ms: int = 150
+        self._loopback_proc: Optional[subprocess.Popen] = None
 
     @staticmethod
     def _pw_dump() -> List[Dict[str, Any]]:
@@ -521,6 +523,16 @@ class PipeWireRouter:
         return None
 
     def cleanup_stale_sinks(self) -> None:
+        if self._loopback_proc is not None:
+            try:
+                self._loopback_proc.terminate()
+                self._loopback_proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self._loopback_proc.kill()
+                except Exception:
+                    pass
+            self._loopback_proc = None
         try:
             for obj in self._pw_dump():
                 props = obj.get("info", {}).get("props", {})
@@ -534,36 +546,61 @@ class PipeWireRouter:
         except Exception:
             pass
 
-    def create_sink(self, device_name: str, mode: str) -> Tuple[int, int]:
+    def set_av_sync(self, av_sync_ms: int) -> bool:
+        """Report Cast hardware delay to PipeWire so Chromium/Helium natively syncs video frames."""
+        self.av_sync_ms = max(0, min(600, int(av_sync_ms)))
+        if self.sink_id is None:
+            return False
+        ns = self.av_sync_ms * 1_000_000
+        res = subprocess.run(
+            ["pw-cli", "set-param", str(self.sink_id), "ProcessLatency", f"{{ ns = {ns} }}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0:
+            self.log(f"Video-Sync (PipeWire ProcessLatency) gesetzt: {self.av_sync_ms} ms")
+            return True
+        return False
+
+    def create_sink(self, device_name: str, mode: str, av_sync_ms: int = 150) -> Tuple[int, int]:
         self.cleanup_stale_sinks()
         self.mode = mode
+        self.av_sync_ms = max(0, min(600, int(av_sync_ms)))
         self.routed_stream_ids.clear()
         self.prev_default_sink_name = self._get_default_sink_name()
 
         safe_desc = f"Google Cast: {device_name}".replace('"', "'")
-        args_str = (
-            f'{{ factory.name=support.null-audio-sink '
-            f'node.name={SINK_NAME} '
-            f'node.description="{safe_desc}" '
-            f'media.class=Audio/Sink '
-            f'object.linger=true '
-            f'audio.position=[FL,FR] }}'
+        # Use pw-loopback with unlinked playback so we get SPA_PARAM_ProcessLatency support
+        # (enables native Chromium/Helium A/V lip-sync) while keeping laptop speakers silent.
+        self._loopback_proc = subprocess.Popen(
+            [
+                "pw-loopback",
+                "--capture-props",
+                f'node.name={SINK_NAME} node.description="{safe_desc}" media.class=Audio/Sink audio.position=[FL,FR]',
+                "--playback-props",
+                f"node.name={SINK_NAME}_out node.autoconnect=false node.passive=true",
+                "--delay",
+                "0",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-        subprocess.check_output(["pw-cli", "create-node", "adapter", args_str], text=True, timeout=5)
 
-        for _ in range(15):
+        for _ in range(25):
             objs = self._pw_dump()
             for obj in objs:
                 props = obj.get("info", {}).get("props", {})
                 if props.get("node.name") == SINK_NAME:
                     self.sink_id = int(obj["id"])
                     self.sink_serial = int(props["object.serial"])
-                    self.log(f"PipeWire-Sink erstellt (id={self.sink_id}, modus={mode})")
+                    self.set_av_sync(self.av_sync_ms)
+                    self.log(f"PipeWire-Sink erstellt (id={self.sink_id}, modus={mode}, sync={self.av_sync_ms}ms)")
                     self.apply_routing()
                     return self.sink_id, self.sink_serial
-            time.sleep(0.1)
+            time.sleep(0.08)
 
-        raise RuntimeError("PipeWire null-audio-sink konnte nicht erstellt werden")
+        raise RuntimeError("PipeWire loopback-sink konnte nicht erstellt werden")
 
     def apply_routing(self) -> int:
         if self.sink_id is None or self.sink_serial is None:
@@ -628,6 +665,17 @@ class PipeWireRouter:
             except Exception:
                 pass
 
+        if self._loopback_proc is not None:
+            try:
+                self._loopback_proc.terminate()
+                self._loopback_proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self._loopback_proc.kill()
+                except Exception:
+                    pass
+            self._loopback_proc = None
+
         if self.sink_id is not None:
             subprocess.run(
                 ["pw-cli", "destroy", str(self.sink_id)],
@@ -656,8 +704,9 @@ class CastController:
         self.device: Optional[Dict[str, Any]] = None
         self.mode: str = "helium"
         self.transport: str = "udp_opus"
-        self.target_delay_ms: int = 80
+        self.target_delay_ms: int = 30
         self.receiver_delay_ms: Optional[int] = None
+        self.av_sync_ms: int = 150
         self.volume: Optional[float] = None
         self.muted: bool = False
         self.bytes_sent: int = 0
@@ -741,19 +790,19 @@ class CastController:
         # pulsesrc with 5ms/10ms buffer hits exact 10ms framing cadence on PipeWire-Pulse
         candidates = [
             (
-                "pulsesrc (5ms)",
-                f"pulsesrc device={SINK_NAME}.monitor buffer-time=10000 latency-time=5000 "
+                "pulsesrc (2.5ms)",
+                f"pulsesrc device={SINK_NAME}.monitor buffer-time=5000 latency-time=2500 "
                 f"! audio/x-raw,format=S16LE,rate={OPUS_SAMPLE_RATE},channels=2 "
                 f"! opusenc bitrate={OPUS_BITRATE} bandwidth=fullband complexity=10 frame-size={OPUS_FRAME_MS} audio-type=restricted-lowdelay "
-                f"! appsink name=sink emit-signals=false sync=false max-buffers=4 drop=true",
+                f"! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true",
             ),
             (
                 "pipewiresrc",
                 f'pipewiresrc target-object={SINK_NAME} stream-properties="p,stream.capture.sink=true" '
                 f"! audio/x-raw,format=S16LE,rate={OPUS_SAMPLE_RATE},channels=2 "
-                f"! queue max-size-time=30000000 leaky=downstream "
+                f"! queue max-size-time=20000000 leaky=downstream "
                 f"! opusenc bitrate={OPUS_BITRATE} bandwidth=fullband complexity=10 frame-size={OPUS_FRAME_MS} audio-type=restricted-lowdelay "
-                f"! appsink name=sink emit-signals=false sync=false max-buffers=4 drop=true",
+                f"! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true",
             ),
         ]
         last_err: Optional[Exception] = None
@@ -1061,6 +1110,7 @@ class CastController:
         model: str = "",
         is_group: bool = False,
         latency_ms: Optional[int] = None,
+        av_sync_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self.lock:
             self.stop_cast(quiet=True)
@@ -1073,13 +1123,20 @@ class CastController:
             self.error = None
             self.mode = mode if mode in ("helium", "system") else "helium"
 
-            # Smart low-latency default: 60ms single speaker, 80ms multizone group
+            # Smart ultra-low-latency default: 20ms single speaker, 40ms multizone group
             if latency_ms is None:
-                req_latency = 80 if is_group else 60
+                req_latency = 40 if is_group else 20
             else:
-                req_latency = max(40, min(600, int(latency_ms)))
+                req_latency = max(10, min(600, int(latency_ms)))
             self.target_delay_ms = req_latency
             self.receiver_delay_ms = None
+
+            # Smart default A/V lip-sync compensation for PipeWire ProcessLatency
+            if av_sync_ms is None:
+                req_sync = 200 if is_group else 130
+            else:
+                req_sync = max(0, min(600, int(av_sync_ms)))
+            self.av_sync_ms = req_sync
 
             self.device = {
                 "ip": ip,
@@ -1097,9 +1154,9 @@ class CastController:
             self._transport_id = None
 
             try:
-                self.pw.create_sink(name, self.mode)
+                self.pw.create_sink(name, self.mode, av_sync_ms=req_sync)
                 self.routed_streams = self.pw.apply_routing()
-                self.log(f"Verbinde mit {name} ({ip}:{port}, Ziel-Latenz={req_latency}ms)…")
+                self.log(f"Verbinde mit {name} ({ip}:{port}, Puffer={req_latency}ms, Video-Sync={req_sync}ms)…")
 
                 sock = open_cast_tls(ip, int(port), timeout=6.0)
                 sock.settimeout(2.0)
@@ -1286,6 +1343,11 @@ class CastController:
             self.routed_streams = 0
             return self.get_status()
 
+    def set_av_sync(self, av_sync_ms: int) -> bool:
+        with self.lock:
+            self.av_sync_ms = max(0, min(600, int(av_sync_ms)))
+            return self.pw.set_av_sync(self.av_sync_ms)
+
     def get_status(self) -> Dict[str, Any]:
         return {
             "state": self.state,
@@ -1295,6 +1357,7 @@ class CastController:
             "transport": self.transport,
             "target_delay_ms": self.target_delay_ms,
             "receiver_delay_ms": self.receiver_delay_ms,
+            "av_sync_ms": self.av_sync_ms,
             "volume": self.volume,
             "muted": self.muted,
             "bytes_sent": self.bytes_sent,
@@ -1399,6 +1462,7 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
             name = body.get("name") or ip
             mode = body.get("mode") or "helium"
             latency_ms = body.get("latency_ms")
+            av_sync_ms = body.get("av_sync_ms")
             if not ip or not port:
                 self._send_json(400, {"error": "ip and port required"})
                 return
@@ -1410,9 +1474,19 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
                 model=str(body.get("model") or ""),
                 is_group=bool(body.get("is_group", False)),
                 latency_ms=int(latency_ms) if latency_ms is not None else None,
+                av_sync_ms=int(av_sync_ms) if av_sync_ms is not None else None,
             )
             code = 200 if status["casting"] else 502
             self._send_json(code, status)
+            return
+
+        if parsed.path == "/api/sync":
+            ms = body.get("av_sync_ms")
+            if ms is None:
+                self._send_json(400, {"error": "av_sync_ms required"})
+                return
+            ok = CONTROLLER.set_av_sync(int(ms))
+            self._send_json(200, {"ok": ok, "status": CONTROLLER.get_status()})
             return
 
         if parsed.path == "/api/stop":

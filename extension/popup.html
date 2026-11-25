@@ -313,11 +313,18 @@
       </div>
     </div>
     <div class="setting-row">
-      <span class="setting-label">Latenz</span>
+      <span class="setting-label">Puffer</span>
       <div class="seg">
-        <button id="lat60" class="active">60 ms</button>
-        <button id="lat120">120 ms</button>
-        <button id="lat220">220 ms</button>
+        <button id="lat20" class="active">20 ms</button>
+        <button id="lat40">40 ms</button>
+        <button id="lat100">100 ms</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <span class="setting-label">Video-Sync</span>
+      <div style="display:flex;align-items:center;gap:6px;flex:1;max-width:170px;">
+        <input id="syncSlider" class="vol-slider" type="range" min="0" max="450" step="10" value="150">
+        <span id="syncMs" class="vol-pct" style="width:40px;">150ms</span>
       </div>
     </div>
     <button id="logToggle" class="log-toggle">Debug-Log anzeigen</button>
