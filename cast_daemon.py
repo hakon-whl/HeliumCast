@@ -498,7 +498,9 @@ class PipeWireRouter:
         self.sink_id: Optional[int] = None
         self.sink_serial: Optional[int] = None
         self.prev_default_sink_name: Optional[str] = None
+        self.prev_default_sink_serial: Optional[int] = None
         self.routed_stream_ids: set[int] = set()
+        self.pinned_local_stream_ids: set[int] = set()
         self.mode: str = "helium"
         self.av_sync_ms: int = 150
         self._loopback_proc: Optional[subprocess.Popen] = None
@@ -563,21 +565,67 @@ class PipeWireRouter:
             return True
         return False
 
+    def set_sink_volume(self, level: Optional[float], muted: Optional[bool]) -> None:
+        if self.sink_id is None:
+            return
+        if level is not None:
+            clamped = max(0.0, min(1.0, float(level)))
+            subprocess.run(
+                ["wpctl", "set-volume", str(self.sink_id), f"{clamped:.3f}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if muted is not None:
+            subprocess.run(
+                ["wpctl", "set-mute", str(self.sink_id), "1" if muted else "0"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+    def get_sink_volume(self) -> Tuple[Optional[float], bool]:
+        if self.sink_id is None:
+            return None, False
+        try:
+            out = subprocess.check_output(["wpctl", "get-volume", str(self.sink_id)], text=True, timeout=2).strip()
+            # Format: "Volume: 0.48" or "Volume: 0.48 [MUTED]"
+            parts = out.split()
+            vol = float(parts[1]) if len(parts) >= 2 else None
+            muted = "[MUTED]" in out
+            return vol, muted
+        except Exception:
+            return None, False
+
     def create_sink(self, device_name: str, mode: str, av_sync_ms: int = 150) -> Tuple[int, int]:
         self.cleanup_stale_sinks()
         self.mode = mode
         self.av_sync_ms = max(0, min(600, int(av_sync_ms)))
         self.routed_stream_ids.clear()
+        self.pinned_local_stream_ids.clear()
         self.prev_default_sink_name = self._get_default_sink_name()
+        self.prev_default_sink_serial = None
+        if self.prev_default_sink_name:
+            try:
+                for obj in self._pw_dump():
+                    props = obj.get("info", {}).get("props", {})
+                    if props.get("node.name") == self.prev_default_sink_name:
+                        self.prev_default_sink_serial = int(props["object.serial"])
+                        break
+            except Exception:
+                pass
 
         safe_desc = f"Google Cast: {device_name}".replace('"', "'")
-        # Use pw-loopback with unlinked playback so we get SPA_PARAM_ProcessLatency support
-        # (enables native Chromium/Helium A/V lip-sync) while keeping laptop speakers silent.
+        # Use pw-loopback with unlinked playback & monitor.channel-volumes=false:
+        # - SPA_PARAM_ProcessLatency enables native Chromium/Helium A/V lip-sync
+        # - monitor.channel-volumes=false ensures hardware volume keys adjust Cast speaker volume
+        #   without attenuating digital capture PCM (no double attenuation)
+        # - node.autoconnect=false keeps laptop speakers completely silent
         self._loopback_proc = subprocess.Popen(
             [
                 "pw-loopback",
                 "--capture-props",
-                f'node.name={SINK_NAME} node.description="{safe_desc}" media.class=Audio/Sink audio.position=[FL,FR]',
+                f'node.name={SINK_NAME} node.description="{safe_desc}" media.class=Audio/Sink audio.position=[FL,FR] monitor.channel-volumes=false',
                 "--playback-props",
                 f"node.name={SINK_NAME}_out node.autoconnect=false node.passive=true",
                 "--delay",
@@ -595,6 +643,14 @@ class PipeWireRouter:
                     self.sink_id = int(obj["id"])
                     self.sink_serial = int(props["object.serial"])
                     self.set_av_sync(self.av_sync_ms)
+                    # Make Cast sink the default sink so hardware Volume Up/Down/Mute keys
+                    # control the Cast speaker instead of changing local laptop speaker volume.
+                    subprocess.run(
+                        ["wpctl", "set-default", str(self.sink_id)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
                     self.log(f"PipeWire-Sink erstellt (id={self.sink_id}, modus={mode}, sync={self.av_sync_ms}ms)")
                     self.apply_routing()
                     return self.sink_id, self.sink_serial
@@ -607,12 +663,6 @@ class PipeWireRouter:
             return 0
 
         if self.mode == "system":
-            subprocess.run(
-                ["wpctl", "set-default", str(self.sink_id)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
             return 1
 
         routed_now = 0
@@ -622,10 +672,12 @@ class PipeWireRouter:
                 props = obj.get("info", {}).get("props", {})
                 if props.get("media.class") != "Stream/Output/Audio":
                     continue
-                app_name = (props.get("application.name") or "").lower()
                 node_name = (props.get("node.name") or "").lower()
+                if node_name == f"{SINK_NAME}_out":
+                    continue
+                app_name = (props.get("application.name") or "").lower()
+                sid = int(obj["id"])
                 if "helium" in app_name or "helium" in node_name:
-                    sid = int(obj["id"])
                     if sid not in self.routed_stream_ids:
                         subprocess.run(
                             ["pw-metadata", "-n", "default", str(sid), "target.object", str(self.sink_serial)],
@@ -636,12 +688,21 @@ class PipeWireRouter:
                         self.routed_stream_ids.add(sid)
                         self.log(f"Helium-Audiostream #{sid} -> Google Cast umgeleitet")
                     routed_now += 1
+                elif self.prev_default_sink_serial is not None and sid not in self.pinned_local_stream_ids:
+                    # Keep non-Helium apps on the untouched local laptop speaker
+                    subprocess.run(
+                        ["pw-metadata", "-n", "default", str(sid), "target.object", str(self.prev_default_sink_serial)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    self.pinned_local_stream_ids.add(sid)
         except Exception as exc:
             self.log(f"Warnung bei Stream-Routing: {exc}")
         return routed_now
 
     def restore_and_destroy(self) -> None:
-        for sid in list(self.routed_stream_ids):
+        for sid in list(self.routed_stream_ids | self.pinned_local_stream_ids):
             subprocess.run(
                 ["pw-metadata", "-n", "default", "-d", str(sid), "target.object"],
                 stdout=subprocess.DEVNULL,
@@ -649,8 +710,9 @@ class PipeWireRouter:
                 check=False,
             )
         self.routed_stream_ids.clear()
+        self.pinned_local_stream_ids.clear()
 
-        if self.mode == "system" and self.prev_default_sink_name:
+        if self.prev_default_sink_name:
             try:
                 for obj in self._pw_dump():
                     props = obj.get("info", {}).get("props", {})
@@ -687,6 +749,7 @@ class PipeWireRouter:
         self.sink_id = None
         self.sink_serial = None
         self.prev_default_sink_name = None
+        self.prev_default_sink_serial = None
 
 
 # ---------------------------------------------------------------------------
@@ -726,6 +789,10 @@ class CastController:
         self._gst_pipe: Optional[Gst.Element] = None
         self._httpd: Optional[http.server.ThreadingHTTPServer] = None
         self._gst_procs: set[subprocess.Popen] = set()
+        self._last_pw_vol: Optional[float] = None
+        self._last_pw_muted: bool = False
+        self._last_sync_to_pw: float = 0.0
+        self._last_sync_from_pw: float = 0.0
 
         self.pw.cleanup_stale_sinks()
 
@@ -1167,6 +1234,12 @@ class CastController:
                     self.log("Wechsle auf HTTP-WAV-Fallback (CC1AD845)…")
                     self._start_http_fallback(gen, stop_ev, sock, ip, int(port), name)
 
+                # Sync initial Cast speaker volume to PipeWire Cast sink & watch hardware Volume keys
+                self._sync_volume_to_pw(self.volume, self.muted)
+                threading.Thread(
+                    target=self._volume_watcher_loop, args=(gen, stop_ev), daemon=True
+                ).start()
+
                 return self.get_status()
             except Exception as exc:
                 err_msg = str(exc)
@@ -1175,6 +1248,44 @@ class CastController:
                 self.state = "ERROR"
                 self.error = err_msg
                 return self.get_status()
+
+    def _sync_volume_to_pw(self, level: Optional[float], muted: Optional[bool]) -> None:
+        if level is not None:
+            self._last_pw_vol = max(0.0, min(1.0, float(level)))
+        if muted is not None:
+            self._last_pw_muted = bool(muted)
+        self._last_sync_to_pw = time.monotonic()
+        self.pw.set_sink_volume(self._last_pw_vol, self._last_pw_muted)
+
+    def _volume_watcher_loop(self, gen: int, stop_ev: threading.Event) -> None:
+        """Mirror hardware Volume Up/Down/Mute key changes from PipeWire Cast sink -> Cast speaker."""
+        while not stop_ev.is_set() and gen == self._gen:
+            stop_ev.wait(0.12)
+            if stop_ev.is_set() or gen != self._gen:
+                break
+            if time.monotonic() - self._last_sync_to_pw < 0.35:
+                continue
+            pw_vol, pw_muted = self.pw.get_sink_volume()
+            if pw_vol is None:
+                continue
+            clamped = max(0.0, min(1.0, pw_vol))
+            if pw_vol > 1.005:
+                # Prevent GNOME over-amplification above 100%
+                self._last_sync_to_pw = time.monotonic()
+                self.pw.set_sink_volume(1.0, None)
+            vol_changed = self._last_pw_vol is None or abs(clamped - self._last_pw_vol) >= 0.005
+            mute_changed = pw_muted != self._last_pw_muted
+            if vol_changed or mute_changed:
+                self._last_pw_vol = clamped
+                self._last_pw_muted = pw_muted
+                self._last_sync_from_pw = time.monotonic()
+                self.set_volume(
+                    None,
+                    None,
+                    level=clamped if vol_changed else None,
+                    muted=pw_muted if mute_changed else None,
+                    sync_pw=False,
+                )
 
     def _routing_watcher_loop(self, gen: int, stop_ev: threading.Event) -> None:
         while not stop_ev.is_set() and gen == self._gen:
@@ -1219,10 +1330,19 @@ class CastController:
             elif ptype == "RECEIVER_STATUS":
                 st = p.get("status", {})
                 vol = st.get("volume", {})
+                vol_updated = False
                 if vol.get("level") is not None:
-                    self.volume = round(float(vol["level"]), 3)
+                    new_lvl = round(float(vol["level"]), 3)
+                    if self.volume is None or abs(new_lvl - self.volume) >= 0.005:
+                        vol_updated = True
+                    self.volume = new_lvl
                 if "muted" in vol:
-                    self.muted = bool(vol["muted"])
+                    new_muted = bool(vol["muted"])
+                    if new_muted != self.muted:
+                        vol_updated = True
+                    self.muted = new_muted
+                if vol_updated and (time.monotonic() - self._last_sync_from_pw > 0.6):
+                    self._sync_volume_to_pw(self.volume, self.muted)
                 apps = st.get("applications", [])
                 still_ours = any(a.get("sessionId") == session_id for a in apps)
                 if session_id and not still_ours:
@@ -1243,7 +1363,14 @@ class CastController:
                 target=self.stop_cast, kwargs={"quiet": False, "expected_gen": gen}, daemon=True
             ).start()
 
-    def set_volume(self, ip: Optional[str], port: Optional[int], level: Optional[float], muted: Optional[bool]) -> bool:
+    def set_volume(
+        self,
+        ip: Optional[str],
+        port: Optional[int],
+        level: Optional[float],
+        muted: Optional[bool],
+        sync_pw: bool = True,
+    ) -> bool:
         with self.lock:
             if (
                 self._cast_sock
@@ -1264,6 +1391,8 @@ class CastController:
                         "urn:x-cast:com.google.cast.receiver",
                         {"type": "SET_VOLUME", "volume": vol_obj, "requestId": self._next_req_id()},
                     )
+                    if sync_pw:
+                        self._sync_volume_to_pw(self.volume, self.muted)
                     return True
                 except Exception:
                     return False
