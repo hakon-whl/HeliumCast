@@ -8,7 +8,7 @@ mkdir -p "${HOME}/.local/bin" "${HOME}/.config/systemd/user"
 
 if [[ "$REPO_DIR" != "$TARGET_DIR" ]]; then
   mkdir -p "$TARGET_DIR"
-  cp -r "$REPO_DIR/cast_daemon.py" "$REPO_DIR/ui.html" "$REPO_DIR/extension" "$TARGET_DIR/"
+  cp -r "$REPO_DIR/cast_daemon.py" "$REPO_DIR/ui.html" "$REPO_DIR/sync.html" "$REPO_DIR/extension" "$TARGET_DIR/"
 fi
 
 chmod +x "$TARGET_DIR/cast_daemon.py"

@@ -12,15 +12,18 @@ target device rejects 85CDB22F.
 
 from __future__ import annotations
 
+import array
 import atexit
 import collections
 import concurrent.futures
 import http.server
 import json
+import math
 import os
 import signal
 import socket
 import ssl
+import statistics
 import struct
 import subprocess
 import sys
@@ -45,6 +48,9 @@ SINK_NAME = "helium_cast_sink"
 CAST_STREAMING_AUDIO_APP_ID = "85CDB22F"
 DEFAULT_MEDIA_RECEIVER_APP_ID = "CC1AD845"
 UI_HTML_PATH = Path(__file__).with_name("ui.html")
+SYNC_HTML_PATH = Path(__file__).with_name("sync.html")
+PROFILES_PATH = Path.home() / ".config" / "helium-cast-profiles.json"
+MAX_AV_SYNC_MS = 1500
 
 OPUS_FRAME_MS = 5
 OPUS_SAMPLE_RATE = 48000
@@ -550,7 +556,7 @@ class PipeWireRouter:
 
     def set_av_sync(self, av_sync_ms: int) -> bool:
         """Report Cast hardware delay to PipeWire so Chromium/Helium natively syncs video frames."""
-        self.av_sync_ms = max(0, min(600, int(av_sync_ms)))
+        self.av_sync_ms = max(0, min(MAX_AV_SYNC_MS, int(av_sync_ms)))
         if self.sink_id is None:
             return False
         ns = self.av_sync_ms * 1_000_000
@@ -597,10 +603,10 @@ class PipeWireRouter:
         except Exception:
             return None, False
 
-    def create_sink(self, device_name: str, mode: str, av_sync_ms: int = 150) -> Tuple[int, int]:
+    def create_sink(self, device_name: str, mode: str, av_sync_ms: int = 220) -> Tuple[int, int]:
         self.cleanup_stale_sinks()
         self.mode = mode
-        self.av_sync_ms = max(0, min(600, int(av_sync_ms)))
+        self.av_sync_ms = max(0, min(MAX_AV_SYNC_MS, int(av_sync_ms)))
         self.routed_stream_ids.clear()
         self.pinned_local_stream_ids.clear()
         self.prev_default_sink_name = self._get_default_sink_name()
@@ -793,8 +799,39 @@ class CastController:
         self._last_pw_muted: bool = False
         self._last_sync_to_pw: float = 0.0
         self._last_sync_from_pw: float = 0.0
+        self._calibrating: bool = False
+        self._profiles: Dict[str, Dict[str, int]] = self._load_profiles()
 
         self.pw.cleanup_stale_sinks()
+
+    @staticmethod
+    def _load_profiles() -> Dict[str, Dict[str, int]]:
+        try:
+            if PROFILES_PATH.is_file():
+                data = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_profiles(self) -> None:
+        try:
+            PROFILES_PATH.parent.mkdir(parents=True, exist_ok=True)
+            PROFILES_PATH.write_text(json.dumps(self._profiles, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _profile_key(device: Dict[str, Any]) -> str:
+        return str(device.get("name") or f"{device.get('ip')}:{device.get('port')}")
+
+    def _get_saved_sync(self, name: str, is_group: bool) -> int:
+        prof = self._profiles.get(name)
+        if prof and "av_sync_ms" in prof:
+            return max(0, min(MAX_AV_SYNC_MS, int(prof["av_sync_ms"])))
+        # Calibrated defaults: single Cast speaker ~220ms, multiroom Cast group ~580ms
+        return 580 if is_group else 220
 
     def log(self, message: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -1198,11 +1235,11 @@ class CastController:
             self.target_delay_ms = req_latency
             self.receiver_delay_ms = None
 
-            # Smart default A/V lip-sync compensation for PipeWire ProcessLatency
+            # Per-device saved A/V lip-sync compensation (falls back to smart speaker/group default)
             if av_sync_ms is None:
-                req_sync = 200 if is_group else 130
+                req_sync = self._get_saved_sync(name, bool(is_group))
             else:
-                req_sync = max(0, min(600, int(av_sync_ms)))
+                req_sync = max(0, min(MAX_AV_SYNC_MS, int(av_sync_ms)))
             self.av_sync_ms = req_sync
 
             self.device = {
@@ -1474,8 +1511,183 @@ class CastController:
 
     def set_av_sync(self, av_sync_ms: int) -> bool:
         with self.lock:
-            self.av_sync_ms = max(0, min(600, int(av_sync_ms)))
+            self.av_sync_ms = max(0, min(MAX_AV_SYNC_MS, int(av_sync_ms)))
+            if self.device:
+                key = self._profile_key(self.device)
+                prof = self._profiles.setdefault(key, {})
+                prof["av_sync_ms"] = self.av_sync_ms
+                self._save_profiles()
             return self.pw.set_av_sync(self.av_sync_ms)
+
+    def calibrate_acoustic_sync(self) -> Dict[str, Any]:
+        """Measure true end-to-end acoustic latency via 3 x 2kHz tone bursts + laptop mic.
+
+        Uses 8 kHz mono mic capture where f = Fs/4 = 2000 Hz allows exact quadrature
+        narrowband energy detection without trigonometric calls and strong rejection
+        of room/fan/voice noise.
+        """
+        with self.lock:
+            if not (self.state in ("PLAYING", "BUFFERING") and self.device and self.pw.sink_id is not None):
+                return {"ok": False, "error": "Bitte zuerst mit einem Lautsprecher verbinden."}
+            if self._calibrating:
+                return {"ok": False, "error": "Kalibrierung läuft bereits."}
+            self._calibrating = True
+            dev_name = self.device["name"]
+
+        mic_pipe = None
+        try:
+            self.log(f"Starte Mikrofon-Kalibrierung für {dev_name} (3 kurze Pieptöne)…")
+            sr = 8000
+            mic_pipe = Gst.parse_launch(
+                f"pulsesrc buffer-time=10000 latency-time=5000 "
+                f"! audio/x-raw,format=S16LE,rate={sr},channels=1 "
+                f"! appsink name=sink emit-signals=false sync=false"
+            )
+            mic_sink = mic_pipe.get_by_name("sink")
+            if mic_pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                return {"ok": False, "error": "Mikrofon konnte nicht geöffnet werden."}
+
+            # Collect (arrival_mono_time, int16_samples) in background thread
+            chunks: List[Tuple[float, array.array]] = []
+            stop_rec = threading.Event()
+
+            def rec_loop() -> None:
+                while not stop_rec.is_set():
+                    s = mic_sink.emit("try-pull-sample", 40_000_000)
+                    if s is None:
+                        continue
+                    t_arr = time.monotonic()
+                    buf = s.get_buffer()
+                    ok, info = buf.map(Gst.MapFlags.READ)
+                    if ok:
+                        arr = array.array("h")
+                        arr.frombytes(bytes(info.data))
+                        buf.unmap(info)
+                        chunks.append((t_arr, arr))
+
+            rec_thread = threading.Thread(target=rec_loop, daemon=True)
+            rec_thread.start()
+            time.sleep(0.35)  # warm up mic pipeline
+
+            # Generate 25 ms Hann-windowed 2000 Hz stereo burst at 48 kHz
+            burst_sr = 48000
+            burst_len = int(burst_sr * 0.025)
+            burst_pcm = bytearray()
+            for i in range(burst_len):
+                win = 0.5 * (1.0 - math.cos(2.0 * math.pi * i / (burst_len - 1)))
+                val = int(22000 * win * math.sin(2.0 * math.pi * 2000.0 * i / burst_sr))
+                burst_pcm.extend(struct.pack("<hh", val, val))
+            burst_bytes = bytes(burst_pcm)
+
+            # Open persistent low-latency pulsesink into helium_cast_sink so burst timing is sharp
+            play_pipe = Gst.parse_launch(
+                f"appsrc name=src format=time is-live=true caps=audio/x-raw,format=S16LE,rate={burst_sr},channels=2 "
+                f"! pulsesink device={SINK_NAME} buffer-time=5000 latency-time=2500 sync=false"
+            )
+            appsrc = play_pipe.get_by_name("src")
+            play_pipe.set_state(Gst.State.PLAYING)
+            time.sleep(0.15)
+
+            play_times: List[float] = []
+            try:
+                for _ in range(3):
+                    t_send = time.monotonic()
+                    play_times.append(t_send)
+                    gbuf = Gst.Buffer.new_allocate(None, len(burst_bytes), None)
+                    gbuf.fill(0, burst_bytes)
+                    appsrc.emit("push-buffer", gbuf)
+                    time.sleep(1.35)
+            finally:
+                play_pipe.set_state(Gst.State.NULL)
+
+            time.sleep(0.25)
+            stop_rec.set()
+            rec_thread.join(timeout=1.5)
+            mic_pipe.set_state(Gst.State.NULL)
+            mic_pipe = None
+
+            if len(chunks) < 5:
+                return {"ok": False, "error": "Keine Mikrofon-Daten empfangen."}
+
+            # Build continuous 4ms (32-sample) 2000Hz narrowband energy timeline
+            # At Fs=8000, f=2000Hz => cos=[1,0,-1,0], sin=[0,1,0,-1]
+            bins: List[Tuple[float, float]] = []
+            bin_size = 32  # 4 ms at 8 kHz
+            for t_end, arr in chunks:
+                n_s = len(arr)
+                if n_s < bin_size:
+                    continue
+                t_start = t_end - (n_s / sr)
+                for off in range(0, n_s - bin_size + 1, bin_size):
+                    i_acc = 0.0
+                    q_acc = 0.0
+                    for k in range(0, bin_size, 4):
+                        i_acc += arr[off + k] - arr[off + k + 2]
+                        q_acc += arr[off + k + 1] - arr[off + k + 3]
+                    energy = math.hypot(i_acc, q_acc) / bin_size
+                    bins.append((t_start + (off / sr), energy))
+
+            if len(bins) < 20:
+                return {"ok": False, "error": "Zu wenige Audio-Samples für Auswertung."}
+
+            delays_ms: List[float] = []
+            snrs: List[float] = []
+            for t_p in play_times:
+                win_bins = [(t - t_p, e) for (t, e) in bins if 0.04 <= (t - t_p) <= 1.25]
+                if len(win_bins) < 20:
+                    continue
+                energies = [e for _, e in win_bins]
+                noise = statistics.median(energies) + 1e-6
+                peak_idx = max(range(len(win_bins)), key=lambda idx: win_bins[idx][1])
+                peak_dt, peak_e = win_bins[peak_idx]
+                snr = peak_e / noise
+                if snr >= 5.5 and peak_e >= 25.0:
+                    # Find leading edge (first bin >= 45% of peak within 30ms before peak)
+                    lead_dt = peak_dt
+                    for j in range(max(0, peak_idx - 8), peak_idx + 1):
+                        if win_bins[j][1] >= peak_e * 0.45:
+                            lead_dt = win_bins[j][0]
+                            break
+                    # Subtract ~15 ms microphone pipeline capture overhead
+                    est_ms = max(0.0, min(float(MAX_AV_SYNC_MS), (lead_dt * 1000.0) - 15.0))
+                    delays_ms.append(est_ms)
+                    snrs.append(snr)
+
+            if not delays_ms:
+                msg = "Kein Signal am Mikrofon erkannt – Lautsprecher evtl. zu leise oder in anderem Raum."
+                self.log(f"Auto-Sync fehlgeschlagen: {msg}")
+                return {"ok": False, "error": msg}
+
+            # Round to nearest 10ms step
+            med = statistics.median(delays_ms)
+            # Filter outliers > 80ms from median if we have 3 readings
+            inliers = [d for d in delays_ms if abs(d - med) <= 80.0] or delays_ms
+            measured_ms = int(round(statistics.median(inliers) / 10.0) * 10)
+            measured_ms = max(0, min(MAX_AV_SYNC_MS, measured_ms))
+
+            self.set_av_sync(measured_ms)
+            self.log(
+                f"Auto-Sync erfolgreich: {measured_ms} ms "
+                f"({len(inliers)}/3 Impulse, Rohwerte={[round(d) for d in delays_ms]} ms, SNR={min(snrs):.1f}x)"
+            )
+            return {
+                "ok": True,
+                "measured_ms": measured_ms,
+                "detections": len(inliers),
+                "raw_ms": [round(d) for d in delays_ms],
+                "status": self.get_status(),
+            }
+        except Exception as exc:
+            self.log(f"Auto-Sync Fehler: {exc}")
+            return {"ok": False, "error": str(exc)}
+        finally:
+            if mic_pipe is not None:
+                try:
+                    mic_pipe.set_state(Gst.State.NULL)
+                except Exception:
+                    pass
+            with self.lock:
+                self._calibrating = False
 
     def get_status(self) -> Dict[str, Any]:
         return {
@@ -1487,6 +1699,8 @@ class CastController:
             "target_delay_ms": self.target_delay_ms,
             "receiver_delay_ms": self.receiver_delay_ms,
             "av_sync_ms": self.av_sync_ms,
+            "calibrating": self._calibrating,
+            "profiles": self._profiles,
             "volume": self.volume,
             "muted": self.muted,
             "bytes_sent": self.bytes_sent,
@@ -1544,6 +1758,11 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             return
+        if parsed.path == "/sync" and SYNC_HTML_PATH.is_file():
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            return
         self.send_response(404)
         self.end_headers()
 
@@ -1559,6 +1778,18 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
             else:
                 self._send_json(404, {"error": "ui.html not found"})
+            return
+
+        if parsed.path == "/sync":
+            if SYNC_HTML_PATH.is_file():
+                body = SYNC_HTML_PATH.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._send_json(404, {"error": "sync.html not found"})
             return
 
         if parsed.path == "/api/status":
@@ -1616,6 +1847,11 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
                 return
             ok = CONTROLLER.set_av_sync(int(ms))
             self._send_json(200, {"ok": ok, "status": CONTROLLER.get_status()})
+            return
+
+        if parsed.path == "/api/calibrate":
+            result = CONTROLLER.calibrate_acoustic_sync()
+            self._send_json(200 if result.get("ok") else 422, result)
             return
 
         if parsed.path == "/api/stop":

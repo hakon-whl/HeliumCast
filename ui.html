@@ -186,10 +186,14 @@
     </div>
     <div class="setting-row">
       <span class="setting-label">Video-Sync</span>
-      <div style="display:flex;align-items:center;gap:6px;flex:1;max-width:170px;">
-        <input id="syncSlider" class="vol-slider" type="range" min="0" max="450" step="10" value="150">
-        <span id="syncMs" class="vol-pct" style="width:40px;">150ms</span>
+      <div style="display:flex;align-items:center;gap:6px;flex:1;max-width:176px;">
+        <input id="syncSlider" class="vol-slider" type="range" min="0" max="1500" step="10" value="220">
+        <span id="syncMs" class="vol-pct" style="width:44px;">220ms</span>
       </div>
+    </div>
+    <div class="setting-row">
+      <span class="setting-label">Kalibrierung</span>
+      <div class="seg"><button id="autoSyncBtn">Auto-Sync</button><button id="openSyncBtn">Testvideo</button></div>
     </div>
     <button id="logToggle" class="log-toggle">Debug-Log anzeigen</button>
     <pre id="debugLogs" class="logs">Noch keine Einträge.</pre>
@@ -209,10 +213,12 @@ const SVG_VOL_ON = '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d
 const SVG_VOL_MUTE = '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>';
 function setMode(m, p=true){ selectedMode = m==="system"?"system":"helium"; if(p) localStorage.setItem("helium_cast_mode",selectedMode); $("modeHelium").classList.toggle("active",selectedMode==="helium"); $("modeSystem").classList.toggle("active",selectedMode==="system"); }
 function setLatency(ms, r=true){ selectedLatency=[20,40,100].includes(ms)?ms:20; localStorage.setItem("helium_cast_latency",String(selectedLatency)); $("lat20").classList.toggle("active",selectedLatency===20); $("lat40").classList.toggle("active",selectedLatency===40); $("lat100").classList.toggle("active",selectedLatency===100); if(r && currentStatus && currentStatus.casting && currentStatus.device) startCast(currentStatus.device); }
-function setSyncUI(ms){ selectedSync=Math.max(0,Math.min(450,Number(ms)||0)); $("syncSlider").value=selectedSync; $("syncMs").textContent=`${selectedSync}ms`; }
+function setSyncUI(ms){ selectedSync=Math.max(0,Math.min(1500,Number(ms)||0)); $("syncSlider").value=selectedSync; $("syncMs").textContent=`${selectedSync}ms`; }
 $("modeHelium").onclick=()=>setMode("helium"); $("modeSystem").onclick=()=>setMode("system");
 $("lat20").onclick=()=>setLatency(20); $("lat40").onclick=()=>setLatency(40); $("lat100").onclick=()=>setLatency(100);
-$("syncSlider").oninput=(e)=>{ const ms=Number(e.target.value); setSyncUI(ms); localStorage.setItem("helium_cast_sync",String(ms)); clearTimeout(syncTimer); syncTimer=setTimeout(async()=>{ syncTimer=null; if(currentStatus && currentStatus.casting) await fetch(`${API}/api/sync`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({av_sync_ms:ms})}); },80); };
+$("syncSlider").oninput=(e)=>{ const ms=Number(e.target.value); setSyncUI(ms); clearTimeout(syncTimer); syncTimer=setTimeout(async()=>{ syncTimer=null; if(currentStatus && currentStatus.casting) await fetch(`${API}/api/sync`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({av_sync_ms:ms})}); },80); };
+$("autoSyncBtn").onclick=async()=>{ if(!currentStatus||!currentStatus.casting){ showError("Bitte zuerst mit einem Lautsprecher verbinden."); return; } showError(""); const b=$("autoSyncBtn"); b.textContent="Misst…"; b.disabled=true; try{ const d=await(await fetch(`${API}/api/calibrate`,{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})).json(); if(d.ok){ setSyncUI(d.measured_ms); if(d.status) renderStatus(d.status); } else showError(d.error||"Kalibrierung fehlgeschlagen"); } finally { b.textContent="Auto-Sync"; b.disabled=false; } };
+$("openSyncBtn").onclick=()=>window.open("/sync","_blank");
 $("settingsBtn").onclick=()=>{ const o=$("settingsDrawer").classList.toggle("open"); $("settingsBtn").classList.toggle("active",o); };
 $("logToggle").onclick=()=>{ const o=$("debugLogs").classList.toggle("open"); $("logToggle").textContent=o?"Debug-Log ausblenden":"Debug-Log anzeigen"; };
 function showError(m){ const e=$("errorBox"); if(m){ e.textContent=m; e.classList.add("visible"); } else { e.textContent=""; e.classList.remove("visible"); } }
@@ -228,6 +234,7 @@ function renderStatus(st){
     card.classList.add("visible"); $("activeName").textContent=st.device.name;
     const ml=st.mode==="system"?"PC":"Helium";
     $("activeMeta").textContent=st.transport==="udp_opus"?`${ml} · Opus 256k · ${st.receiver_delay_ms||st.target_delay_ms} ms`:`${ml} · WAV`;
+    if(st.av_sync_ms!=null && !syncTimer) setSyncUI(st.av_sync_ms);
     if(st.volume!=null && !volTimer){ const p=Math.round(st.volume*100); $("volSlider").value=p; $("volPct").textContent=`${p}%`; }
     $("volIcon").innerHTML=st.muted?SVG_VOL_MUTE:SVG_VOL_ON;
   } else card.classList.remove("visible");
@@ -253,7 +260,7 @@ function renderDevices(){
 }
 async function fetchStatus(){ try{ renderStatus(await (await fetch(`${API}/api/status`)).json()); } catch(_){ $("statusText").textContent="Offline"; $("statusPill").className="status-pill err"; } }
 async function fetchDevices(){ $("refreshBtn").classList.add("spinning"); try{ devices=(await (await fetch(`${API}/api/devices`)).json()).devices||[]; renderDevices(); } finally { $("refreshBtn").classList.remove("spinning"); } }
-async function startCast(d){ showError(""); const r=await fetch(`${API}/api/cast`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ip:d.ip,port:d.port,name:d.name,model:d.model||"",is_group:!!d.is_group,mode:selectedMode,latency_ms:selectedLatency,av_sync_ms:selectedSync})}); renderStatus(await r.json()); }
+async function startCast(d){ showError(""); const r=await fetch(`${API}/api/cast`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ip:d.ip,port:d.port,name:d.name,model:d.model||"",is_group:!!d.is_group,mode:selectedMode,latency_ms:selectedLatency})}); renderStatus(await r.json()); }
 async function stopCast(){ renderStatus(await (await fetch(`${API}/api/stop`,{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})).json()); }
 $("stopBtn").onclick=stopCast; $("refreshBtn").onclick=()=>{ fetchStatus(); fetchDevices(); };
 $("volSlider").oninput=(e)=>{ const p=Number(e.target.value); $("volPct").textContent=`${p}%`; clearTimeout(volTimer); volTimer=setTimeout(async()=>{ volTimer=null; await fetch(`${API}/api/volume`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({level:p/100})}); },100); };

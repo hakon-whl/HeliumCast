@@ -48,7 +48,7 @@ function setLatency(ms, reconnect = true) {
 }
 
 function setSyncUI(ms) {
-  selectedSync = Math.max(0, Math.min(450, Number(ms) || 0));
+  selectedSync = Math.max(0, Math.min(1500, Number(ms) || 0));
   $("syncSlider").value = selectedSync;
   $("syncMs").textContent = `${selectedSync}ms`;
 }
@@ -62,7 +62,6 @@ $("lat100").addEventListener("click", () => setLatency(100));
 $("syncSlider").addEventListener("input", (e) => {
   const ms = Number(e.target.value);
   setSyncUI(ms);
-  localStorage.setItem("helium_cast_sync", String(ms));
   clearTimeout(syncTimer);
   syncTimer = setTimeout(async () => {
     syncTimer = null;
@@ -74,6 +73,44 @@ $("syncSlider").addEventListener("input", (e) => {
       });
     }
   }, 80);
+});
+
+$("autoSyncBtn").addEventListener("click", async () => {
+  if (!currentStatus || !currentStatus.casting) {
+    showError("Bitte zuerst mit einem Lautsprecher verbinden.");
+    return;
+  }
+  showError("");
+  const btn = $("autoSyncBtn");
+  btn.textContent = "Misst…";
+  btn.disabled = true;
+  try {
+    const r = await fetch(`${API}/api/calibrate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const data = await r.json();
+    if (data.ok) {
+      setSyncUI(data.measured_ms);
+      if (data.status) renderStatus(data.status);
+    } else {
+      showError(data.error || "Kalibrierung fehlgeschlagen");
+    }
+  } catch (e) {
+    showError("Auto-Sync Fehler: " + e.message);
+  } finally {
+    btn.textContent = "Auto-Sync";
+    btn.disabled = false;
+  }
+});
+
+$("openSyncBtn").addEventListener("click", () => {
+  if (typeof chrome !== "undefined" && chrome.tabs) {
+    chrome.tabs.create({ url: `${API}/sync` });
+  } else {
+    window.open(`${API}/sync`, "_blank");
+  }
 });
 
 $("settingsBtn").addEventListener("click", () => {
@@ -142,6 +179,9 @@ function renderStatus(st) {
       $("activeMeta").textContent = `${modeLabel} · Opus 256k · ${ms} ms`;
     } else {
       $("activeMeta").textContent = `${modeLabel} · WAV`;
+    }
+    if (st.av_sync_ms !== null && st.av_sync_ms !== undefined && !syncTimer) {
+      setSyncUI(st.av_sync_ms);
     }
     if (st.volume !== null && st.volume !== undefined && !volTimer) {
       const pct = Math.round(st.volume * 100);
@@ -255,7 +295,6 @@ async function startCast(d) {
         is_group: !!d.is_group,
         mode: selectedMode,
         latency_ms: selectedLatency,
-        av_sync_ms: selectedSync,
       }),
     });
     renderStatus(await r.json());

@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helium Cast · Video-Sync Kalibrierung</title>
+<style>
+  :root {
+    --bg: #111215; --surface: #181a1f; --surface-hover: #22252d;
+    --border: rgba(255,255,255,0.09); --text: #eef0f4; --muted: #848c9c;
+    --accent: #528bff; --live: #22c55e; --live-bg: rgba(34,197,94,0.12);
+    --danger: #ef4444; --danger-bg: rgba(239,68,68,0.14);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh; display: flex; justify-content: center; align-items: flex-start;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    font-size: 13.5px; line-height: 1.45; padding: 28px 16px;
+  }
+  .wrap { width: 100%; max-width: 520px; display: flex; flex-direction: column; gap: 14px; }
+  .head { display: flex; align-items: center; justify-content: space-between; }
+  .title { font-size: 16px; font-weight: 600; }
+  .pill { font-size: 11.5px; padding: 3px 9px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); }
+  .pill.live { color: var(--live); background: var(--live-bg); border-color: rgba(34,197,94,0.3); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .video-box {
+    position: relative; width: 100%; aspect-ratio: 16 / 7;
+    background: #0b0c0e; border-radius: 9px; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    border: 1px solid var(--border);
+  }
+  video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .overlay-btn {
+    position: absolute; background: var(--accent); color: #fff; border: none;
+    border-radius: 8px; padding: 10px 18px; font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  .overlay-btn.hidden { display: none; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .val { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .slider {
+    width: 100%; -webkit-appearance: none; appearance: none; height: 4px;
+    border-radius: 99px; background: rgba(255,255,255,0.16); outline: none; cursor: pointer;
+  }
+  .slider::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: var(--text); cursor: pointer;
+  }
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn {
+    background: #20232a; color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 11px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .btn:hover { background: #2a2e38; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .msg { font-size: 12px; color: var(--muted); min-height: 18px; }
+  .msg.ok { color: var(--live); }
+  .msg.err { color: #fca5a5; }
+  .hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <span class="title">Video-Sync Kalibrierung</span>
+    <span id="devPill" class="pill">Prüfe Verbindung…</span>
+  </div>
+
+  <div class="card">
+    <div class="video-box">
+      <video id="syncVideo" loop playsinline controls></video>
+      <button id="startVideoBtn" class="overlay-btn">Sync-Testvideo starten</button>
+    </div>
+
+    <div class="row">
+      <div>
+        <div style="font-size:11.5px;color:var(--muted);">Video-Sync (PipeWire ProcessLatency)</div>
+        <div id="syncVal" class="val">0 ms</div>
+      </div>
+      <div class="btn-row">
+        <button class="btn" data-delta="-50">−50</button>
+        <button class="btn" data-delta="-10">−10</button>
+        <button class="btn" data-delta="10">+10</button>
+        <button class="btn" data-delta="50">+50</button>
+      </div>
+    </div>
+
+    <input id="syncSlider" class="slider" type="range" min="0" max="1500" step="10" value="220">
+
+    <div class="row">
+      <div class="btn-row">
+        <button id="autoBtn" class="btn primary">Auto-Sync (Mikrofon)</button>
+        <button id="resyncBtn" class="btn">Video kurz neu synchronisieren</button>
+      </div>
+    </div>
+
+    <div id="msgBox" class="msg"></div>
+    <div class="hint">
+      <b>So stellst du es perfekt ein:</b><br>
+      1. <b>Auto-Sync</b> spielt 3 kurze Pieptöne über den Cast-Lautsprecher ab und misst die echte Verzögerung über dein Laptop-Mikrofon (Wert wird automatisch pro Lautsprecher/Gruppe gespeichert).<br>
+      2. Oder starte das <b>Sync-Testvideo</b> (echtes HTML5-<code>&lt;video&gt;</code>) und schiebe den Regler (oder Pfeiltasten <b>← / →</b>), bis der weiße Blitz in der Mitte genau mit dem Piepton zusammenfällt. Nach großen Sprüngen kurz <i>neu synchronisieren</i> klicken.
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let syncMs = 220;
+let timer = null;
+let videoReady = false;
+
+function setMsg(text, cls = "") {
+  const el = $("msgBox");
+  el.textContent = text;
+  el.className = "msg" + (cls ? " " + cls : "");
+}
+
+function updateUI(ms) {
+  syncMs = Math.max(0, Math.min(1500, Math.round(ms / 10) * 10));
+  $("syncSlider").value = syncMs;
+  $("syncVal").textContent = `${syncMs} ms`;
+}
+
+async function pushSync(ms, immediate = false) {
+  updateUI(ms);
+  clearTimeout(timer);
+  const send = async () => {
+    try {
+      const r = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ av_sync_ms: syncMs }),
+      });
+      const data = await r.json();
+      if (data.ok) setMsg(`Gespeichert (${syncMs} ms) – gilt automatisch für dieses Gerät.`, "ok");
+    } catch (e) {
+      setMsg("Fehler beim Setzen: " + e.message, "err");
+    }
+  };
+  if (immediate) await send();
+  else timer = setTimeout(send, 80);
+}
+
+$("syncSlider").addEventListener("input", (e) => pushSync(Number(e.target.value), false));
+document.querySelectorAll("[data-delta]").forEach((btn) => {
+  btn.addEventListener("click", () => pushSync(syncMs + Number(btn.dataset.delta), true));
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") { e.preventDefault(); pushSync(syncMs - (e.shiftKey ? 50 : 10), true); }
+  if (e.key === "ArrowRight") { e.preventDefault(); pushSync(syncMs + (e.shiftKey ? 50 : 10), true); }
+});
+
+$("resyncBtn").addEventListener("click", () => {
+  const v = $("syncVideo");
+  if (!v.src) return;
+  const wasPlaying = !v.paused;
+  v.pause();
+  setTimeout(() => {
+    v.currentTime = v.currentTime;
+    if (wasPlaying) v.play().catch(() => {});
+  }, 180);
+});
+
+$("autoBtn").addEventListener("click", async () => {
+  const v = $("syncVideo");
+  const wasPlaying = v.src && !v.paused;
+  if (wasPlaying) v.pause();
+  $("autoBtn").disabled = true;
+  setMsg("Messe echte Latenz (3 kurze Pieptöne über den Lautsprecher, bitte kurz ruhig)…");
+  try {
+    const r = await fetch("/api/calibrate", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const data = await r.json();
+    if (data.ok) {
+      updateUI(data.measured_ms);
+      setMsg(`Gemessen & gespeichert: ${data.measured_ms} ms (${data.detections}/3 Impulse erkannt, Roh: ${data.raw_ms.join(", ")} ms)`, "ok");
+      if (wasPlaying) setTimeout(() => v.play().catch(() => {}), 250);
+    } else {
+      setMsg(data.error || "Kalibrierung fehlgeschlagen.", "err");
+    }
+  } catch (e) {
+    setMsg("Fehler: " + e.message, "err");
+  } finally {
+    $("autoBtn").disabled = false;
+  }
+});
+
+// Generate a real 4-second 60fps HTML5 WebM <video> with an exact frame-locked flash + 1kHz click every 1.000s
+// so Chromium exercises its real AudioRendererImpl + pa_stream_get_latency A/V sync path!
+async function buildAndPlaySyncVideo() {
+  if (videoReady) {
+    $("syncVideo").play().catch(() => {});
+    $("startVideoBtn").classList.add("hidden");
+    return;
+  }
+  $("startVideoBtn").disabled = true;
+  $("startVideoBtn").textContent = "Erzeuge 60fps Sync-Video…";
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 640;
+  canvas.height = 280;
+  const ctx = canvas.getContext("2d");
+
+  const ac = new AudioContext({ sampleRate: 48000 });
+  const dest = ac.createMediaStreamDestination();
+  const stream = new MediaStream([
+    ...canvas.captureStream(60).getVideoTracks(),
+    ...dest.stream.getAudioTracks(),
+  ]);
+
+  const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
+    ? "video/webm;codecs=vp8,opus"
+    : "video/webm";
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1500000 });
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+
+  const durationSec = 4.0;
+  const startAudioTime = ac.currentTime + 0.08;
+  // Schedule 4 crisp 1 kHz 20 ms ticks at t = 0.5, 1.5, 2.5, 3.5 s
+  const beatOffsets = [0.5, 1.5, 2.5, 3.5];
+  for (const bo of beatOffsets) {
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = "sine";
+    osc.frequency.value = 1000;
+    const t0 = startAudioTime + bo;
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.linearRampToValueAtTime(0.45, t0 + 0.003);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.025);
+    osc.connect(gain);
+    gain.connect(dest);
+    osc.start(t0);
+    osc.stop(t0 + 0.03);
+  }
+
+  rec.start();
+  const tRecStart = performance.now() + 80;
+  let rafId = 0;
+
+  function draw() {
+    const tSec = (performance.now() - tRecStart) / 1000;
+    const phase = ((tSec % 1.0) + 1.0) % 1.0; // 0.5 is exact beat center!
+    const distFromBeat = Math.abs(phase - 0.5);
+    const isFlash = distFromBeat < 0.022;
+
+    ctx.fillStyle = isFlash ? "#1e3a28" : "#0b0c0e";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Center target line
+    ctx.fillStyle = isFlash ? "#22c55e" : "rgba(255,255,255,0.18)";
+    ctx.fillRect(canvas.width / 2 - 2, 24, 4, canvas.height - 48);
+
+    // Moving bar crossing center at phase === 0.5
+    const barX = phase * canvas.width;
+    ctx.fillStyle = isFlash ? "#ffffff" : "#528bff";
+    ctx.fillRect(barX - 7, 46, 14, canvas.height - 92);
+
+    // Flash badge
+    if (isFlash) {
+      ctx.fillStyle = "#22c55e";
+      ctx.font = "bold 26px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("BEEP", canvas.width / 2, canvas.height - 20);
+    }
+
+    if (tSec < durationSec) {
+      rafId = requestAnimationFrame(draw);
+    } else {
+      cancelAnimationFrame(rafId);
+      rec.stop();
+    }
+  }
+
+  const blob = await new Promise((resolve) => {
+    rec.onstop = () => resolve(new Blob(chunks, { type: mime }));
+    draw();
+  });
+  await ac.close();
+
+  const v = $("syncVideo");
+  v.src = URL.createObjectURL(blob);
+  videoReady = true;
+  $("startVideoBtn").classList.add("hidden");
+  await v.play().catch(() => {});
+}
+
+$("startVideoBtn").addEventListener("click", buildAndPlaySyncVideo);
+
+async function loadStatus() {
+  try {
+    const r = await fetch("/api/status");
+    const st = await r.json();
+    const pill = $("devPill");
+    if (st.casting && st.device) {
+      pill.textContent = `${st.device.name} · ${st.receiver_delay_ms || st.target_delay_ms} ms Puffer`;
+      pill.className = "pill live";
+    } else {
+      pill.textContent = "Nicht verbunden";
+      pill.className = "pill";
+    }
+    if (st.av_sync_ms != null && !timer) updateUI(st.av_sync_ms);
+  } catch (_) {}
+}
+loadStatus();
+setInterval(loadStatus, 2000);
+</script>
+</body>
+</html>

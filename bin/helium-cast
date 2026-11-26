@@ -51,6 +51,8 @@ def main() -> int:
     p_sync = sub.add_parser("sync", help="Video-Sync (PipeWire ProcessLatency in ms) live setzen")
     p_sync.add_argument("ms", type=int)
 
+    sub.add_parser("calibrate", help="Akustische Auto-Sync-Kalibrierung über Mikrofon starten")
+
     args = parser.parse_args()
 
     if args.cmd == "list":
@@ -109,6 +111,15 @@ def main() -> int:
         res = api("POST", "/api/sync", {"av_sync_ms": args.ms})
         print(f"Video-Sync: {res['status']['av_sync_ms']} ms" if res.get("ok") else "Fehlgeschlagen")
         return 0 if res.get("ok") else 1
+
+    if args.cmd == "calibrate":
+        print("Starte akustische Kalibrierung (3 kurze Pieptöne)…")
+        res = api("POST", "/api/calibrate", {})
+        if res.get("ok"):
+            print(f"Gemessen & gespeichert: {res['measured_ms']} ms ({res['detections']}/3 Impulse, Rohwerte: {res['raw_ms']} ms)")
+            return 0
+        print(f"Fehlgeschlagen: {res.get('error')}", file=sys.stderr)
+        return 1
 
     if args.cmd == "status":
         st = api("GET", "/api/status")

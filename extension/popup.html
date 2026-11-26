@@ -322,9 +322,16 @@
     </div>
     <div class="setting-row">
       <span class="setting-label">Video-Sync</span>
-      <div style="display:flex;align-items:center;gap:6px;flex:1;max-width:170px;">
-        <input id="syncSlider" class="vol-slider" type="range" min="0" max="450" step="10" value="150">
-        <span id="syncMs" class="vol-pct" style="width:40px;">150ms</span>
+      <div style="display:flex;align-items:center;gap:6px;flex:1;max-width:176px;">
+        <input id="syncSlider" class="vol-slider" type="range" min="0" max="1500" step="10" value="220">
+        <span id="syncMs" class="vol-pct" style="width:44px;">220ms</span>
+      </div>
+    </div>
+    <div class="setting-row">
+      <span class="setting-label">Kalibrierung</span>
+      <div class="seg">
+        <button id="autoSyncBtn">Auto-Sync</button>
+        <button id="openSyncBtn">Testvideo</button>
       </div>
     </div>
     <button id="logToggle" class="log-toggle">Debug-Log anzeigen</button>
