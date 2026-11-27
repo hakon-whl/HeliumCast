@@ -192,8 +192,12 @@
       </div>
     </div>
     <div class="setting-row">
+      <span class="setting-label">Auto-Sync</span>
+      <div class="seg"><button id="autoOn" class="active">Ein</button><button id="autoOff">Aus</button></div>
+    </div>
+    <div class="setting-row">
       <span class="setting-label">Kalibrierung</span>
-      <div class="seg"><button id="autoSyncBtn">Auto-Sync</button><button id="openSyncBtn">Testvideo</button></div>
+      <div class="seg"><button id="autoSyncBtn">Jetzt messen</button><button id="openSyncBtn">Testvideo</button></div>
     </div>
     <button id="logToggle" class="log-toggle">Debug-Log anzeigen</button>
     <pre id="debugLogs" class="logs">Noch keine Einträge.</pre>
@@ -217,17 +221,22 @@ function setSyncUI(ms){ selectedSync=Math.max(0,Math.min(1500,Number(ms)||0)); $
 $("modeHelium").onclick=()=>setMode("helium"); $("modeSystem").onclick=()=>setMode("system");
 $("lat20").onclick=()=>setLatency(20); $("lat40").onclick=()=>setLatency(40); $("lat100").onclick=()=>setLatency(100);
 $("syncSlider").oninput=(e)=>{ const ms=Number(e.target.value); setSyncUI(ms); clearTimeout(syncTimer); syncTimer=setTimeout(async()=>{ syncTimer=null; if(currentStatus && currentStatus.casting) await fetch(`${API}/api/sync`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({av_sync_ms:ms})}); },80); };
-$("autoSyncBtn").onclick=async()=>{ if(!currentStatus||!currentStatus.casting){ showError("Bitte zuerst mit einem Lautsprecher verbinden."); return; } showError(""); const b=$("autoSyncBtn"); b.textContent="Misst…"; b.disabled=true; try{ const d=await(await fetch(`${API}/api/calibrate`,{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})).json(); if(d.ok){ setSyncUI(d.measured_ms); if(d.status) renderStatus(d.status); } else showError(d.error||"Kalibrierung fehlgeschlagen"); } finally { b.textContent="Auto-Sync"; b.disabled=false; } };
+function setAutoSyncUI(en){ $("autoOn").classList.toggle("active",!!en); $("autoOff").classList.toggle("active",!en); }
+async function setAutoSync(en){ setAutoSyncUI(en); try{ await fetch(`${API}/api/settings`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({auto_sync_on_start:!!en})}); }catch(_){} }
+$("autoOn").onclick=()=>setAutoSync(true); $("autoOff").onclick=()=>setAutoSync(false);
+$("autoSyncBtn").onclick=async()=>{ if(!currentStatus||!currentStatus.casting){ showError("Bitte zuerst mit einem Lautsprecher verbinden."); return; } showError(""); const b=$("autoSyncBtn"); b.textContent="Misst…"; b.disabled=true; try{ const d=await(await fetch(`${API}/api/calibrate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:"auto"})})).json(); if(d.ok){ setSyncUI(d.measured_ms); if(d.status) renderStatus(d.status); } else showError(d.error||"Kalibrierung fehlgeschlagen"); } finally { b.textContent="Jetzt messen"; b.disabled=false; } };
 $("openSyncBtn").onclick=()=>window.open("/sync","_blank");
 $("settingsBtn").onclick=()=>{ const o=$("settingsDrawer").classList.toggle("open"); $("settingsBtn").classList.toggle("active",o); };
 $("logToggle").onclick=()=>{ const o=$("debugLogs").classList.toggle("open"); $("logToggle").textContent=o?"Debug-Log ausblenden":"Debug-Log anzeigen"; };
 function showError(m){ const e=$("errorBox"); if(m){ e.textContent=m; e.classList.add("visible"); } else { e.textContent=""; e.classList.remove("visible"); } }
 function renderStatus(st){
   currentStatus=st; const pill=$("statusPill"), txt=$("statusText"); pill.className="status-pill";
-  if(st.state==="PLAYING"){ const ms=st.receiver_delay_ms||st.target_delay_ms; txt.textContent=st.transport==="udp_opus"&&ms?`${ms} ms`:"Aktiv"; pill.classList.add("live"); }
+  if(st.calibrating){ txt.textContent="Sync…"; pill.classList.add("busy"); }
+  else if(st.state==="PLAYING"){ const ms=st.receiver_delay_ms||st.target_delay_ms; txt.textContent=st.transport==="udp_opus"&&ms?`${ms} ms`:"Aktiv"; pill.classList.add("live"); }
   else if(st.state==="CONNECTING"||st.state==="BUFFERING"){ txt.textContent="Verbindet"; pill.classList.add("busy"); }
   else if(st.state==="ERROR"){ txt.textContent="Fehler"; pill.classList.add("err"); }
   else txt.textContent="Bereit";
+  if(st.auto_sync_on_start!==undefined) setAutoSyncUI(st.auto_sync_on_start);
   showError(st.error||"");
   const card=$("activeCard");
   if(st.casting && st.device){

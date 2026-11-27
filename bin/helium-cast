@@ -51,7 +51,9 @@ def main() -> int:
     p_sync = sub.add_parser("sync", help="Video-Sync (PipeWire ProcessLatency in ms) live setzen")
     p_sync.add_argument("ms", type=int)
 
-    sub.add_parser("calibrate", help="Akustische Auto-Sync-Kalibrierung über Mikrofon starten")
+    p_cal = sub.add_parser("calibrate", help="Auto-Sync-Kalibrierung starten (passiv ohne Piepton, oder --active)")
+    p_cal.add_argument("--active", action="store_true", help="Aktive 3-Piepton-Messung erzwingen")
+    p_cal.add_argument("--passive", action="store_true", help="Nur stille passive Korrelation (ohne Piepton)")
 
     args = parser.parse_args()
 
@@ -113,10 +115,12 @@ def main() -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "calibrate":
-        print("Starte akustische Kalibrierung (3 kurze Pieptöne)…")
-        res = api("POST", "/api/calibrate", {})
+        cal_mode = "active" if args.active else ("passive" if args.passive else "auto")
+        print(f"Starte Auto-Sync ({cal_mode})…")
+        res = api("POST", "/api/calibrate", {"mode": cal_mode})
         if res.get("ok"):
-            print(f"Gemessen & gespeichert: {res['measured_ms']} ms ({res['detections']}/3 Impulse, Rohwerte: {res['raw_ms']} ms)")
+            method = res.get("method", "active")
+            print(f"Gemessen & gespeichert ({method}): {res['measured_ms']} ms (Rohwerte: {res.get('raw_ms')} ms)")
             return 0
         print(f"Fehlgeschlagen: {res.get('error')}", file=sys.stderr)
         return 1

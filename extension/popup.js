@@ -75,6 +75,25 @@ $("syncSlider").addEventListener("input", (e) => {
   }, 80);
 });
 
+function setAutoSyncUI(enabled) {
+  $("autoOn").classList.toggle("active", !!enabled);
+  $("autoOff").classList.toggle("active", !enabled);
+}
+
+async function updateAutoSyncSetting(enabled) {
+  setAutoSyncUI(enabled);
+  try {
+    await fetch(`${API}/api/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_sync_on_start: !!enabled }),
+    });
+  } catch (_e) {}
+}
+
+$("autoOn").addEventListener("click", () => updateAutoSyncSetting(true));
+$("autoOff").addEventListener("click", () => updateAutoSyncSetting(false));
+
 $("autoSyncBtn").addEventListener("click", async () => {
   if (!currentStatus || !currentStatus.casting) {
     showError("Bitte zuerst mit einem Lautsprecher verbinden.");
@@ -88,7 +107,7 @@ $("autoSyncBtn").addEventListener("click", async () => {
     const r = await fetch(`${API}/api/calibrate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: JSON.stringify({ mode: "auto" }),
     });
     const data = await r.json();
     if (data.ok) {
@@ -100,7 +119,7 @@ $("autoSyncBtn").addEventListener("click", async () => {
   } catch (e) {
     showError("Auto-Sync Fehler: " + e.message);
   } finally {
-    btn.textContent = "Auto-Sync";
+    btn.textContent = "Jetzt messen";
     btn.disabled = false;
   }
 });
@@ -153,7 +172,10 @@ function renderStatus(st) {
   const txt = $("statusText");
   pill.className = "status-pill";
 
-  if (st.state === "PLAYING") {
+  if (st.calibrating) {
+    txt.textContent = "Sync…";
+    pill.classList.add("busy");
+  } else if (st.state === "PLAYING") {
     const ms = st.receiver_delay_ms || st.target_delay_ms;
     txt.textContent = st.transport === "udp_opus" && ms ? `${ms} ms` : "Aktiv";
     pill.classList.add("live");
@@ -167,6 +189,9 @@ function renderStatus(st) {
     txt.textContent = "Bereit";
   }
 
+  if (st.auto_sync_on_start !== undefined) {
+    setAutoSyncUI(st.auto_sync_on_start);
+  }
   showError(st.error || "");
 
   const card = $("activeCard");

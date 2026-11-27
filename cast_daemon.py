@@ -800,12 +800,15 @@ class CastController:
         self._last_sync_to_pw: float = 0.0
         self._last_sync_from_pw: float = 0.0
         self._calibrating: bool = False
-        self._profiles: Dict[str, Dict[str, int]] = self._load_profiles()
+        self._profiles: Dict[str, Any] = self._load_profiles()
+        self.auto_sync_on_start: bool = bool(
+            self._profiles.get("_settings", {}).get("auto_sync_on_start", True)
+        )
 
         self.pw.cleanup_stale_sinks()
 
     @staticmethod
-    def _load_profiles() -> Dict[str, Dict[str, int]]:
+    def _load_profiles() -> Dict[str, Any]:
         try:
             if PROFILES_PATH.is_file():
                 data = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
@@ -822,13 +825,27 @@ class CastController:
         except Exception:
             pass
 
+    def set_auto_sync_on_start(self, enabled: bool) -> bool:
+        with self.lock:
+            self.auto_sync_on_start = bool(enabled)
+            settings = self._profiles.setdefault("_settings", {})
+            if isinstance(settings, dict):
+                settings["auto_sync_on_start"] = self.auto_sync_on_start
+            self._save_profiles()
+            self.log(f"On-the-Fly Auto-Sync beim Start: {'aktiviert' if self.auto_sync_on_start else 'deaktiviert'}")
+            return self.auto_sync_on_start
+
     @staticmethod
     def _profile_key(device: Dict[str, Any]) -> str:
         return str(device.get("name") or f"{device.get('ip')}:{device.get('port')}")
 
+    def _has_saved_sync(self, name: str) -> bool:
+        prof = self._profiles.get(name)
+        return isinstance(prof, dict) and "av_sync_ms" in prof
+
     def _get_saved_sync(self, name: str, is_group: bool) -> int:
         prof = self._profiles.get(name)
-        if prof and "av_sync_ms" in prof:
+        if isinstance(prof, dict) and "av_sync_ms" in prof:
             return max(0, min(MAX_AV_SYNC_MS, int(prof["av_sync_ms"])))
         # Calibrated defaults: single Cast speaker ~220ms, multiroom Cast group ~580ms
         return 580 if is_group else 220
@@ -1276,6 +1293,10 @@ class CastController:
                 threading.Thread(
                     target=self._volume_watcher_loop, args=(gen, stop_ev), daemon=True
                 ).start()
+                if self.auto_sync_on_start:
+                    threading.Thread(
+                        target=self._auto_sync_on_start_loop, args=(gen, stop_ev), daemon=True
+                    ).start()
 
                 return self.get_status()
             except Exception as exc:
@@ -1519,6 +1540,366 @@ class CastController:
                 self._save_profiles()
             return self.pw.set_av_sync(self.av_sync_ms)
 
+    @staticmethod
+    def _compute_onset_flux(samples: array.array, sr: int = 8000, hop_ms: int = 5) -> List[float]:
+        """Extract 200 Hz high-passed log-energy onset flux (room-reverb resistant)."""
+        hop = sr * hop_ms // 1000
+        hp: List[float] = []
+        prev_x = 0.0
+        prev_y = 0.0
+        alpha = 0.78  # ~300 Hz 1st-order high-pass to reject room/fan rumble
+        for x in samples:
+            y = alpha * (prev_y + x - prev_x)
+            prev_x = x
+            prev_y = y
+            hp.append(y)
+
+        log_e: List[float] = []
+        for off in range(0, len(hp) - hop + 1, hop):
+            s = 0.0
+            for k in range(off, off + hop):
+                v = hp[k]
+                s += v * v
+            log_e.append(math.log1p(s / hop))
+
+        flux = [0.0]
+        for i in range(1, len(log_e)):
+            d = log_e[i] - log_e[i - 1]
+            flux.append(d if d > 0.0 else 0.0)
+        return flux
+
+    @staticmethod
+    def _correlate_flux(
+        ref_flux: List[float],
+        mic_flux: List[float],
+        hop_ms: int = 5,
+        min_ms: int = 60,
+        max_ms: int = 1450,
+    ) -> Optional[Dict[str, float]]:
+        n = min(len(ref_flux), len(mic_flux))
+        min_lag = min_ms // hop_ms
+        max_lag = min(max_ms // hop_ms, n - 80)
+        if max_lag <= min_lag:
+            return None
+
+        scores: List[Tuple[int, float]] = []
+        for lag in range(min_lag, max_lag + 1):
+            m = n - lag
+            sr_sum = sum(ref_flux[i] for i in range(m))
+            sm_sum = sum(mic_flux[i + lag] for i in range(m))
+            mr = sr_sum / m
+            mm = sm_sum / m
+            num = 0.0
+            dr = 0.0
+            dm = 0.0
+            for i in range(m):
+                xr = ref_flux[i] - mr
+                xm = mic_flux[i + lag] - mm
+                num += xr * xm
+                dr += xr * xr
+                dm += xm * xm
+            denom = math.sqrt(dr * dm)
+            r = (num / denom) if denom > 1e-9 else 0.0
+            scores.append((lag * hop_ms, r))
+
+        vals = [r for _, r in scores]
+        mean_r = statistics.mean(vals)
+        std_r = statistics.stdev(vals) + 1e-9
+        best_ms, best_r = max(scores, key=lambda x: x[1])
+        z = (best_r - mean_r) / std_r
+        outside = [r for (ms, r) in scores if abs(ms - best_ms) > 60]
+        second_r = max(outside) if outside else 0.0
+        ratio = best_r / max(second_r, 0.05)
+        return {"best_ms": float(best_ms), "r": best_r, "z": z, "second_r": second_r, "ratio": ratio}
+
+    @staticmethod
+    def _is_real_mic_in_use() -> bool:
+        """Return True if another app is actively recording from a real Audio/Source mic."""
+        try:
+            objs = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=4))
+            nodes = {o["id"]: o for o in objs if o.get("type") == "PipeWire:Interface:Node"}
+            real_sources = {
+                nid
+                for nid, o in nodes.items()
+                if o.get("info", {}).get("props", {}).get("media.class") == "Audio/Source"
+            }
+            my_pid = str(os.getpid())
+            for o in objs:
+                if o.get("type") != "PipeWire:Interface:Link":
+                    continue
+                info = o.get("info", {})
+                if info.get("output-node-id") not in real_sources:
+                    continue
+                dst = nodes.get(info.get("input-node-id"))
+                if not dst:
+                    continue
+                if dst.get("info", {}).get("state") != "running":
+                    continue
+                dst_props = dst.get("info", {}).get("props", {})
+                if str(dst_props.get("application.process.id", "")) == my_pid:
+                    continue
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _is_cast_audio_playing(self, probe_sec: float = 0.6) -> bool:
+        """Check silently (without opening mic) if audible audio is flowing through helium_cast_sink."""
+        pipe = None
+        try:
+            pipe = Gst.parse_launch(
+                f"pulsesrc device={SINK_NAME}.monitor buffer-time=10000 latency-time=5000 "
+                f"! audio/x-raw,format=S16LE,rate=8000,channels=1 "
+                f"! appsink name=sink emit-signals=false sync=false"
+            )
+            sink = pipe.get_by_name("sink")
+            if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                return False
+            deadline = time.monotonic() + probe_sec
+            energy_sum = 0.0
+            sample_cnt = 0
+            while time.monotonic() < deadline:
+                s = sink.emit("try-pull-sample", 80_000_000)
+                if s is None:
+                    continue
+                buf = s.get_buffer()
+                ok, info = buf.map(Gst.MapFlags.READ)
+                if ok:
+                    arr = array.array("h")
+                    arr.frombytes(bytes(info.data))
+                    buf.unmap(info)
+                    for x in arr:
+                        energy_sum += x * x
+                    sample_cnt += len(arr)
+            if sample_cnt == 0:
+                return False
+            rms = math.sqrt(energy_sum / sample_cnt)
+            return rms >= 160.0
+        except Exception:
+            return False
+        finally:
+            if pipe is not None:
+                try:
+                    pipe.set_state(Gst.State.NULL)
+                except Exception:
+                    pass
+
+    def _auto_sync_on_start_loop(self, gen: int, stop_ev: threading.Event) -> None:
+        """Wait for playback stabilization + real audio, then run silent passive Auto-Sync once."""
+        # Wait 2.5s for Cast speaker playout clock to stabilize after connecting
+        if stop_ev.wait(2.5) or gen != self._gen:
+            return
+
+        # Watch silently (no mic opened!) for up to 45s until audio is actually playing
+        deadline = time.monotonic() + 45.0
+        while not stop_ev.is_set() and gen == self._gen and time.monotonic() < deadline:
+            if self._is_cast_audio_playing(probe_sec=0.6):
+                if self._is_real_mic_in_use():
+                    self.log("Passiver Auto-Sync übersprungen (Mikrofon wird von anderer App genutzt)")
+                    return
+                self.calibrate_passive_sync(gen=gen, stop_ev=stop_ev, auto_trigger=True)
+                return
+            stop_ev.wait(1.5)
+
+    def calibrate_passive_sync(
+        self,
+        gen: Optional[int] = None,
+        stop_ev: Optional[threading.Event] = None,
+        record_sec: float = 3.8,
+        auto_trigger: bool = False,
+    ) -> Dict[str, Any]:
+        """Silently measure true acoustic delay by cross-correlating live playback audio with mic."""
+        with self.lock:
+            if not (self.state in ("PLAYING", "BUFFERING") and self.device and self.pw.sink_id is not None):
+                return {"ok": False, "error": "Bitte zuerst mit einem Lautsprecher verbinden."}
+            if gen is not None and gen != self._gen:
+                return {"ok": False, "error": "Session gewechselt."}
+            if self._calibrating:
+                return {"ok": False, "error": "Kalibrierung läuft bereits."}
+            self._calibrating = True
+            active_gen = self._gen
+            dev_name = self.device["name"]
+            had_saved = self._has_saved_sync(dev_name)
+            prev_sync = self.av_sync_ms
+
+        ref_pipe = None
+        mic_pipe = None
+        try:
+            if self._is_real_mic_in_use():
+                return {"ok": False, "error": "Mikrofon wird gerade von einer anderen App verwendet."}
+
+            self.log(f"Passiver Auto-Sync läuft für {dev_name} (~{record_sec:.1f}s, ohne Piepton)…")
+            sr = 8000
+            hop_ms = 5
+            ref_pipe = Gst.parse_launch(
+                f"pulsesrc device={SINK_NAME}.monitor buffer-time=10000 latency-time=5000 "
+                f"! audio/x-raw,format=S16LE,rate={sr},channels=1 "
+                f"! appsink name=sink emit-signals=false sync=false"
+            )
+            mic_pipe = Gst.parse_launch(
+                f"pulsesrc buffer-time=10000 latency-time=5000 "
+                f"! audio/x-raw,format=S16LE,rate={sr},channels=1 "
+                f"! appsink name=sink emit-signals=false sync=false"
+            )
+            ref_sink = ref_pipe.get_by_name("sink")
+            mic_sink = mic_pipe.get_by_name("sink")
+
+            if (
+                ref_pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE
+                or mic_pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE
+            ):
+                return {"ok": False, "error": "Audio- oder Mikrofon-Capture konnte nicht gestartet werden."}
+
+            ref_chunks: List[Tuple[float, array.array]] = []
+            mic_chunks: List[Tuple[float, array.array]] = []
+            done_rec = threading.Event()
+
+            def pull_loop(sink_el, dest_list):
+                while not done_rec.is_set() and active_gen == self._gen:
+                    if stop_ev is not None and stop_ev.is_set():
+                        break
+                    s = sink_el.emit("try-pull-sample", 50_000_000)
+                    if s is None:
+                        continue
+                    t_arr = time.monotonic()
+                    buf = s.get_buffer()
+                    ok, info = buf.map(Gst.MapFlags.READ)
+                    if ok:
+                        arr = array.array("h")
+                        arr.frombytes(bytes(info.data))
+                        buf.unmap(info)
+                        dest_list.append((t_arr, arr))
+
+            t_r = threading.Thread(target=pull_loop, args=(ref_sink, ref_chunks), daemon=True)
+            t_m = threading.Thread(target=pull_loop, args=(mic_sink, mic_chunks), daemon=True)
+            t_r.start()
+            t_m.start()
+
+            t_end = time.monotonic() + record_sec
+            while time.monotonic() < t_end and active_gen == self._gen:
+                if stop_ev is not None and stop_ev.is_set():
+                    break
+                time.sleep(0.1)
+
+            done_rec.set()
+            t_r.join(timeout=1.0)
+            t_m.join(timeout=1.0)
+            # Close mic immediately!
+            mic_pipe.set_state(Gst.State.NULL)
+            ref_pipe.set_state(Gst.State.NULL)
+            mic_pipe = None
+            ref_pipe = None
+
+            if active_gen != self._gen or (stop_ev is not None and stop_ev.is_set()):
+                return {"ok": False, "error": "Abgebrochen."}
+            if len(ref_chunks) < 10 or len(mic_chunks) < 10:
+                return {"ok": False, "error": "Zu wenige Audio-Samples aufgenommen."}
+
+            # Align both timelines onto a common wall-clock start t0 (skip initial 0.25s warmup)
+            t0 = max(ref_chunks[0][0] - len(ref_chunks[0][1]) / sr, mic_chunks[0][0] - len(mic_chunks[0][1]) / sr) + 0.25
+            t1 = min(ref_chunks[-1][0], mic_chunks[-1][0])
+            if t1 - t0 < 2.2:
+                return {"ok": False, "error": "Aufnahmefenster zu kurz."}
+
+            n_samples = int((t1 - t0) * sr)
+            ref_buf = array.array("h", [0] * n_samples)
+            mic_buf = array.array("h", [0] * n_samples)
+
+            def fill_aligned(chunks_list, target_buf):
+                for t_chunk_end, arr in chunks_list:
+                    t_chunk_start = t_chunk_end - (len(arr) / sr)
+                    start_idx = int(round((t_chunk_start - t0) * sr))
+                    for k, val in enumerate(arr):
+                        dst = start_idx + k
+                        if 0 <= dst < n_samples:
+                            target_buf[dst] = val
+
+            fill_aligned(ref_chunks, ref_buf)
+            fill_aligned(mic_chunks, mic_buf)
+
+            ref_flux = self._compute_onset_flux(ref_buf, sr=sr, hop_ms=hop_ms)
+            mic_flux = self._compute_onset_flux(mic_buf, sr=sr, hop_ms=hop_ms)
+
+            if max(ref_flux) < 0.7:
+                msg = "Kein dynamisches Audio im Stream erkannt (pausiert oder zu leise)."
+                if auto_trigger:
+                    self.log(f"Passiver Auto-Sync: {msg}")
+                return {"ok": False, "error": msg}
+
+            corr = self._correlate_flux(ref_flux, mic_flux, hop_ms=hop_ms, min_ms=60, max_ms=1450)
+            if not corr:
+                return {"ok": False, "error": "Korrelation fehlgeschlagen."}
+
+            r_val = corr["r"]
+            z_val = corr["z"]
+            ratio = corr["ratio"]
+            best_ms = int(round(corr["best_ms"] / 10.0) * 10)
+            best_ms = max(0, min(MAX_AV_SYNC_MS, best_ms))
+
+            confident = (r_val >= 0.22) and (z_val >= 4.5) and (ratio >= 1.35)
+            if not confident:
+                msg = (
+                    f"Signal am Mikrofon zu schwach/undeutlich (r={r_val:.2f}, z={z_val:.1f}, ratio={ratio:.2f}) "
+                    f"– behalte {prev_sync} ms."
+                )
+                self.log(f"Passiver Auto-Sync: {msg}")
+                return {"ok": False, "error": msg, "candidate_ms": best_ms, "confidence": corr}
+
+            # Hysteresis for automatic background trigger: skip tiny <30ms tweaks if already calibrated
+            if auto_trigger and had_saved and abs(best_ms - prev_sync) < 30:
+                self.log(
+                    f"Passiver Auto-Sync bestätigt {prev_sync} ms "
+                    f"(gemessen: {best_ms} ms, r={r_val:.2f}, z={z_val:.1f}σ)"
+                )
+                return {
+                    "ok": True,
+                    "method": "passive",
+                    "measured_ms": prev_sync,
+                    "raw_ms": [best_ms],
+                    "detections": 1,
+                    "status": self.get_status(),
+                }
+
+            self.set_av_sync(best_ms)
+            self.log(
+                f"Passiver Auto-Sync erfolgreich: {best_ms} ms "
+                f"(r={r_val:.2f}, z={z_val:.1f}σ, ratio={ratio:.2f}x, ohne Piepton)"
+            )
+            return {
+                "ok": True,
+                "method": "passive",
+                "measured_ms": best_ms,
+                "raw_ms": [best_ms],
+                "detections": 1,
+                "status": self.get_status(),
+            }
+        except Exception as exc:
+            self.log(f"Passiver Auto-Sync Fehler: {exc}")
+            return {"ok": False, "error": str(exc)}
+        finally:
+            for p_el in (mic_pipe, ref_pipe):
+                if p_el is not None:
+                    try:
+                        p_el.set_state(Gst.State.NULL)
+                    except Exception:
+                        pass
+            with self.lock:
+                self._calibrating = False
+
+    def calibrate_smart(self, mode: str = "auto") -> Dict[str, Any]:
+        """Run passive (silent) sync if audio is playing, or active 3-beep sync."""
+        if mode == "passive":
+            return self.calibrate_passive_sync(auto_trigger=False)
+        if mode == "active":
+            return self.calibrate_acoustic_sync()
+        # mode == "auto": prefer silent passive correlation when audio is currently playing
+        if self._is_cast_audio_playing(probe_sec=0.5):
+            res = self.calibrate_passive_sync(auto_trigger=False)
+            if res.get("ok"):
+                return res
+            self.log("Passiver Sync nicht eindeutig – nutze 3-Impuls-Fallback…")
+        return self.calibrate_acoustic_sync()
+
     def calibrate_acoustic_sync(self) -> Dict[str, Any]:
         """Measure true end-to-end acoustic latency via 3 x 2kHz tone bursts + laptop mic.
 
@@ -1699,6 +2080,7 @@ class CastController:
             "target_delay_ms": self.target_delay_ms,
             "receiver_delay_ms": self.receiver_delay_ms,
             "av_sync_ms": self.av_sync_ms,
+            "auto_sync_on_start": self.auto_sync_on_start,
             "calibrating": self._calibrating,
             "profiles": self._profiles,
             "volume": self.volume,
@@ -1850,8 +2232,15 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/calibrate":
-            result = CONTROLLER.calibrate_acoustic_sync()
+            cal_mode = str(body.get("mode") or "auto")
+            result = CONTROLLER.calibrate_smart(mode=cal_mode)
             self._send_json(200 if result.get("ok") else 422, result)
+            return
+
+        if parsed.path == "/api/settings":
+            if "auto_sync_on_start" in body:
+                CONTROLLER.set_auto_sync_on_start(bool(body["auto_sync_on_start"]))
+            self._send_json(200, {"ok": True, "status": CONTROLLER.get_status()})
             return
 
         if parsed.path == "/api/stop":
