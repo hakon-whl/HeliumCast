@@ -7,7 +7,7 @@
   :root {
     --bg: #111215;
     --surface: #181a1f;
-    --surface-hover: #20232a;
+    --surface-hover: #21242b;
     --border: rgba(255, 255, 255, 0.08);
     --text: #eef0f4;
     --muted: #848c9c;
@@ -19,7 +19,7 @@
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    width: 304px;
+    width: 284px;
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
@@ -30,37 +30,27 @@
   }
   .app { display: flex; flex-direction: column; gap: 8px; }
 
-  /* Header */
   .header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 2px 2px 4px;
+    padding: 2px 2px 3px;
   }
   .title-wrap { display: flex; align-items: center; gap: 7px; }
   .title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em; }
-  .status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 11px;
-    color: var(--muted);
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-  }
   .dot {
-    width: 6px; height: 6px; border-radius: 50%;
+    width: 7px; height: 7px; border-radius: 50%;
     background: var(--muted);
-    opacity: 0.6;
+    opacity: 0.45;
+    transition: background 0.15s, opacity 0.15s;
   }
-  .status-pill.live { color: var(--live); background: var(--live-bg); border-color: rgba(34,197,94,0.28); }
-  .status-pill.live .dot { background: var(--live); opacity: 1; }
-  .status-pill.busy { color: var(--accent); border-color: rgba(82,139,255,0.3); }
-  .status-pill.busy .dot { background: var(--accent); opacity: 1; }
-  .status-pill.err { color: var(--danger); background: var(--danger-bg); border-color: rgba(239,68,68,0.3); }
-  .status-pill.err .dot { background: var(--danger); opacity: 1; }
+  .dot.live { background: var(--live); opacity: 1; }
+  .dot.busy { background: var(--accent); opacity: 1; }
+  .dot.err { background: var(--danger); opacity: 1; }
+  .status-txt { font-size: 11px; color: var(--muted); }
+  .status-txt.live { color: var(--live); }
+  .status-txt.busy { color: var(--accent); }
+  .status-txt.err { color: var(--danger); }
 
   .header-actions { display: flex; align-items: center; gap: 2px; }
   .icon-btn {
@@ -73,55 +63,52 @@
     cursor: pointer;
     transition: background 0.12s, color 0.12s;
   }
-  .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
-  .icon-btn.active { background: var(--surface-hover); color: var(--text); }
+  .icon-btn:hover, .icon-btn.active { background: var(--surface-hover); color: var(--text); }
   .icon-btn svg { width: 14px; height: 14px; }
   .spinning svg { animation: spin 0.75s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Error banner */
   .error-box {
     display: none;
-    font-size: 11.5px;
+    font-size: 11px;
     color: #fca5a5;
     background: var(--danger-bg);
     border: 1px solid rgba(239,68,68,0.28);
     border-radius: 8px;
-    padding: 7px 9px;
+    padding: 6px 8px;
   }
   .error-box.visible { display: block; }
 
-  /* Active playback bar */
   .active-card {
     display: none;
     flex-direction: column;
     gap: 8px;
     background: var(--surface);
     border: 1px solid rgba(34, 197, 94, 0.28);
-    border-radius: 9px;
+    border-radius: 10px;
     padding: 9px 10px;
   }
   .active-card.visible { display: flex; }
   .active-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .active-info { min-width: 0; }
-  .active-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .active-meta { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .active-name {
+    font-weight: 600; font-size: 13px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   .stop-btn {
-    display: inline-flex; align-items: center; gap: 5px;
     background: var(--danger-bg);
     color: #f87171;
-    border: 1px solid rgba(239,68,68,0.28);
+    border: 1px solid rgba(239,68,68,0.25);
     border-radius: 6px;
-    padding: 4px 9px;
-    font-size: 11.5px;
+    padding: 3px 9px;
+    font-size: 11px;
     font-weight: 600;
     cursor: pointer;
     flex-shrink: 0;
   }
   .stop-btn:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
 
-  .vol-row { display: flex; align-items: center; gap: 7px; }
-  .vol-slider {
+  .vol-row { display: flex; align-items: center; gap: 6px; }
+  .slider {
     flex: 1;
     -webkit-appearance: none;
     appearance: none;
@@ -131,29 +118,28 @@
     outline: none;
     cursor: pointer;
   }
-  .vol-slider::-webkit-slider-thumb {
+  .slider::-webkit-slider-thumb {
     -webkit-appearance: none;
     width: 11px; height: 11px;
     border-radius: 50%;
     background: var(--text);
     cursor: pointer;
   }
-  .vol-pct {
-    width: 28px;
+  .num {
+    width: 30px;
     text-align: right;
     font-size: 11px;
     color: var(--muted);
     font-variant-numeric: tabular-nums;
   }
 
-  /* Device list */
-  .devices { display: flex; flex-direction: column; gap: 3px; max-height: 256px; overflow-y: auto; }
+  .devices { display: flex; flex-direction: column; gap: 2px; max-height: 256px; overflow-y: auto; }
   .dev-btn {
     width: 100%;
     text-align: left;
     background: transparent;
     color: var(--text);
-    border: 1px solid transparent;
+    border: none;
     border-radius: 8px;
     padding: 7px 8px;
     display: flex;
@@ -161,10 +147,9 @@
     justify-content: space-between;
     gap: 10px;
     cursor: pointer;
-    transition: background 0.12s, border-color 0.12s;
+    transition: background 0.12s;
   }
   .dev-btn:hover { background: var(--surface); }
-  .dev-btn.selected { background: var(--live-bg); border-color: rgba(34,197,94,0.22); }
   .dev-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
   .dev-ico {
     width: 26px; height: 26px;
@@ -175,28 +160,26 @@
     flex-shrink: 0;
   }
   .dev-btn:hover .dev-ico { color: var(--text); }
-  .dev-btn.selected .dev-ico { background: rgba(34,197,94,0.18); color: var(--live); }
   .dev-ico svg { width: 14px; height: 14px; }
   .dev-text { min-width: 0; }
   .dev-name { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .dev-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .dev-state { font-size: 11px; color: var(--muted); flex-shrink: 0; }
-  .dev-btn.selected .dev-state { color: var(--live); font-weight: 600; }
+  .dev-state { font-size: 11px; color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
 
   .empty {
     text-align: center;
     color: var(--muted);
     font-size: 12px;
-    padding: 20px 10px;
+    padding: 18px 10px;
     border-radius: 8px;
     background: var(--surface);
   }
 
-  /* Collapsible settings drawer (hidden by default for minimal UI) */
+  /* Minimal collapsible settings (only 2 rows + subtle links) */
   .settings-drawer {
     display: none;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
     padding-top: 8px;
     border-top: 1px solid var(--border);
   }
@@ -207,7 +190,7 @@
     justify-content: space-between;
     gap: 8px;
   }
-  .setting-label { font-size: 11.5px; color: var(--muted); }
+  .setting-label { font-size: 11.5px; color: var(--muted); flex-shrink: 0; }
   .seg {
     display: inline-flex;
     background: var(--surface);
@@ -216,27 +199,42 @@
     padding: 2px;
     gap: 2px;
   }
-  .seg button {
+  .seg button, .pill-btn {
     background: transparent;
     color: var(--muted);
     border: none;
     border-radius: 5px;
-    padding: 3px 8px;
+    padding: 3px 9px;
     font-size: 11px;
     font-weight: 500;
     cursor: pointer;
   }
   .seg button.active { background: var(--surface-hover); color: var(--text); font-weight: 600; }
-  .log-toggle {
+  .pill-btn {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 3px 8px;
+    flex-shrink: 0;
+  }
+  .pill-btn:hover { background: var(--surface-hover); }
+  .pill-btn:disabled { opacity: 0.5; cursor: default; }
+  .sync-ctrl { display: flex; align-items: center; gap: 6px; flex: 1; }
+  .footer-links {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 1px;
+  }
+  .link-btn {
     background: none;
     border: none;
     color: var(--muted);
     font-size: 11px;
-    text-align: left;
     cursor: pointer;
     padding: 2px 0;
   }
-  .log-toggle:hover { color: var(--text); }
+  .link-btn:hover { color: var(--text); }
   pre.logs {
     display: none;
     background: #0c0d10;
@@ -259,10 +257,11 @@
   <div class="header">
     <div class="title-wrap">
       <span class="title">Cast</span>
-      <span id="statusPill" class="status-pill"><span class="dot"></span><span id="statusText">Bereit</span></span>
+      <span id="statusDot" class="dot"></span>
+      <span id="statusText" class="status-txt"></span>
     </div>
     <div class="header-actions">
-      <button id="refreshBtn" class="icon-btn" title="Geräte aktualisieren" aria-label="Aktualisieren">
+      <button id="refreshBtn" class="icon-btn" title="Aktualisieren" aria-label="Aktualisieren">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
         </svg>
@@ -282,21 +281,18 @@
 
   <div id="activeCard" class="active-card">
     <div class="active-row">
-      <div class="active-info">
-        <div id="activeName" class="active-name">–</div>
-        <div id="activeMeta" class="active-meta">–</div>
-      </div>
+      <div id="activeName" class="active-name">–</div>
       <button id="stopBtn" class="stop-btn">Stop</button>
     </div>
     <div class="vol-row">
-      <button id="muteBtn" class="icon-btn" title="Stummschalten" aria-label="Stummschalten">
+      <button id="muteBtn" class="icon-btn" title="Stumm" aria-label="Stumm">
         <svg id="volIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
           <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
         </svg>
       </button>
-      <input id="volSlider" class="vol-slider" type="range" min="0" max="100" value="50">
-      <span id="volPct" class="vol-pct">50%</span>
+      <input id="volSlider" class="slider" type="range" min="0" max="100" value="50">
+      <span id="volPct" class="num">50%</span>
     </div>
   </div>
 
@@ -306,44 +302,24 @@
 
   <div id="settingsDrawer" class="settings-drawer">
     <div class="setting-row">
-      <span class="setting-label">Quelle</span>
+      <span class="setting-label">Ton</span>
       <div class="seg">
         <button id="modeHelium" class="active">Helium</button>
         <button id="modeSystem">PC</button>
       </div>
     </div>
     <div class="setting-row">
-      <span class="setting-label">Puffer</span>
-      <div class="seg">
-        <button id="lat20">20</button>
-        <button id="lat40" class="active">40</button>
-        <button id="lat100">100</button>
-        <button id="lat200">200 ms</button>
+      <span class="setting-label">Sync</span>
+      <div class="sync-ctrl">
+        <input id="syncSlider" class="slider" type="range" min="0" max="1500" step="5" value="280">
+        <span id="syncMs" class="num" style="width:40px;">280ms</span>
+        <button id="autoSyncBtn" class="pill-btn" title="Verzögerung automatisch messen">Auto</button>
       </div>
     </div>
-    <div class="setting-row">
-      <span class="setting-label">Video-Sync</span>
-      <div style="display:flex;align-items:center;gap:6px;flex:1;max-width:176px;">
-        <input id="syncSlider" class="vol-slider" type="range" min="0" max="1500" step="5" value="280">
-        <span id="syncMs" class="vol-pct" style="width:44px;">280ms</span>
-      </div>
+    <div class="footer-links">
+      <button id="openSyncBtn" class="link-btn">Testvideo</button>
+      <button id="logToggle" class="link-btn">Log</button>
     </div>
-    <div id="syncTelemetry" class="setting-label" style="font-size:10.5px;opacity:0.85;display:none;"></div>
-    <div class="setting-row">
-      <span class="setting-label">Auto-Sync</span>
-      <div class="seg">
-        <button id="autoOn" class="active">Ein</button>
-        <button id="autoOff">Aus</button>
-      </div>
-    </div>
-    <div class="setting-row">
-      <span class="setting-label">Kalibrierung</span>
-      <div class="seg">
-        <button id="autoSyncBtn">Jetzt messen</button>
-        <button id="openSyncBtn">Testvideo</button>
-      </div>
-    </div>
-    <button id="logToggle" class="log-toggle">Debug-Log anzeigen</button>
     <pre id="debugLogs" class="logs">Noch keine Einträge.</pre>
   </div>
 </div>

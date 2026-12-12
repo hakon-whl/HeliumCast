@@ -1,7 +1,6 @@
 const API = "http://127.0.0.1:18475";
 
 let selectedMode = localStorage.getItem("helium_cast_mode") || "helium";
-let selectedLatency = Number(localStorage.getItem("helium_cast_latency") || 40);
 let selectedSync = Number(localStorage.getItem("helium_cast_sync") || 280);
 let currentStatus = null;
 let devices = [];
@@ -36,18 +35,6 @@ function setMode(m, persist = true) {
   $("modeSystem").classList.toggle("active", selectedMode === "system");
 }
 
-function setLatency(ms, reconnect = true) {
-  selectedLatency = [20, 40, 100, 200].includes(ms) ? ms : 40;
-  localStorage.setItem("helium_cast_latency", String(selectedLatency));
-  $("lat20").classList.toggle("active", selectedLatency === 20);
-  $("lat40").classList.toggle("active", selectedLatency === 40);
-  $("lat100").classList.toggle("active", selectedLatency === 100);
-  $("lat200").classList.toggle("active", selectedLatency === 200);
-  if (reconnect && currentStatus && currentStatus.casting && currentStatus.device) {
-    startCast(currentStatus.device);
-  }
-}
-
 function setSyncUI(ms) {
   selectedSync = Math.max(0, Math.min(1500, Number(ms) || 0));
   $("syncSlider").value = selectedSync;
@@ -56,10 +43,6 @@ function setSyncUI(ms) {
 
 $("modeHelium").addEventListener("click", () => setMode("helium"));
 $("modeSystem").addEventListener("click", () => setMode("system"));
-$("lat20").addEventListener("click", () => setLatency(20));
-$("lat40").addEventListener("click", () => setLatency(40));
-$("lat100").addEventListener("click", () => setLatency(100));
-$("lat200").addEventListener("click", () => setLatency(200));
 
 $("syncSlider").addEventListener("input", (e) => {
   const ms = Number(e.target.value);
@@ -77,33 +60,14 @@ $("syncSlider").addEventListener("input", (e) => {
   }, 80);
 });
 
-function setAutoSyncUI(enabled) {
-  $("autoOn").classList.toggle("active", !!enabled);
-  $("autoOff").classList.toggle("active", !enabled);
-}
-
-async function updateAutoSyncSetting(enabled) {
-  setAutoSyncUI(enabled);
-  try {
-    await fetch(`${API}/api/settings`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ auto_sync_on_start: !!enabled }),
-    });
-  } catch (_e) {}
-}
-
-$("autoOn").addEventListener("click", () => updateAutoSyncSetting(true));
-$("autoOff").addEventListener("click", () => updateAutoSyncSetting(false));
-
 $("autoSyncBtn").addEventListener("click", async () => {
   if (!currentStatus || !currentStatus.casting) {
-    showError("Bitte zuerst mit einem Lautsprecher verbinden.");
+    showError("Zuerst mit einem Lautsprecher verbinden.");
     return;
   }
   showError("");
   const btn = $("autoSyncBtn");
-  btn.textContent = "Misst…";
+  btn.textContent = "…";
   btn.disabled = true;
   try {
     const r = await fetch(`${API}/api/calibrate`, {
@@ -116,12 +80,12 @@ $("autoSyncBtn").addEventListener("click", async () => {
       setSyncUI(data.measured_ms);
       if (data.status) renderStatus(data.status);
     } else {
-      showError(data.error || "Kalibrierung fehlgeschlagen");
+      showError(data.error || "Messung fehlgeschlagen");
     }
   } catch (e) {
-    showError("Auto-Sync Fehler: " + e.message);
+    showError("Sync-Fehler: " + e.message);
   } finally {
-    btn.textContent = "Jetzt messen";
+    btn.textContent = "Auto";
     btn.disabled = false;
   }
 });
@@ -141,7 +105,7 @@ $("settingsBtn").addEventListener("click", () => {
 
 $("logToggle").addEventListener("click", () => {
   const open = $("debugLogs").classList.toggle("open");
-  $("logToggle").textContent = open ? "Debug-Log ausblenden" : "Debug-Log anzeigen";
+  $("logToggle").textContent = open ? "Log ausblenden" : "Log";
 });
 
 function showError(msg) {
@@ -170,67 +134,39 @@ function renderStatus(st) {
   currentStatus = st;
   updateBadge(st);
 
-  const pill = $("statusPill");
+  const dot = $("statusDot");
   const txt = $("statusText");
-  pill.className = "status-pill";
+  dot.className = "dot";
+  txt.className = "status-txt";
 
   if (st.calibrating) {
+    dot.classList.add("busy");
+    txt.classList.add("busy");
     txt.textContent = "Sync…";
-    pill.classList.add("busy");
   } else if (st.state === "PLAYING") {
-    const ms = st.receiver_delay_ms || st.target_delay_ms;
-    txt.textContent = st.transport === "udp_opus" && ms ? `${ms} ms` : "Aktiv";
-    pill.classList.add("live");
+    dot.classList.add("live");
+    txt.classList.add("live");
+    txt.textContent = "Aktiv";
   } else if (st.state === "CONNECTING" || st.state === "BUFFERING") {
-    txt.textContent = "Verbindet";
-    pill.classList.add("busy");
+    dot.classList.add("busy");
+    txt.classList.add("busy");
+    txt.textContent = "Verbindet…";
   } else if (st.state === "ERROR") {
+    dot.classList.add("err");
+    txt.classList.add("err");
     txt.textContent = "Fehler";
-    pill.classList.add("err");
   } else {
-    txt.textContent = "Bereit";
+    txt.textContent = "";
   }
 
-  if (st.auto_sync_on_start !== undefined) {
-    setAutoSyncUI(st.auto_sync_on_start);
-  }
   showError(st.error || "");
 
   const card = $("activeCard");
   if (st.casting && st.device) {
     card.classList.add("visible");
     $("activeName").textContent = st.device.name;
-    const modeLabel = st.mode === "system" ? "PC" : "Helium";
-    if (st.transport === "udp_opus") {
-      const ms = st.receiver_delay_ms || st.target_delay_ms;
-      $("activeMeta").textContent = `${modeLabel} · Opus 256k · ${ms} ms`;
-    } else {
-      $("activeMeta").textContent = `${modeLabel} · WAV`;
-    }
     if (st.av_sync_ms !== null && st.av_sync_ms !== undefined && !syncTimer) {
       setSyncUI(st.av_sync_ms);
-    }
-    const tel = $("syncTelemetry");
-    if (tel) {
-      const parts = [];
-      if (st.hardware_base_ms !== null && st.hardware_base_ms !== undefined) {
-        parts.push(`Basis ${st.hardware_base_ms}ms + ${st.receiver_delay_ms || st.target_delay_ms}ms`);
-      }
-      if (st.rtt_ms !== null && st.rtt_ms !== undefined) {
-        parts.push(`RTT ${st.rtt_ms}ms`);
-      }
-      if (st.youtube && st.youtube.display_lag_ms != null) {
-        parts.push(`YT Display ${Math.round(st.youtube.display_lag_ms)}ms`);
-      }
-      if (st.youtube && st.youtube.chromium_output_latency_ms != null) {
-        parts.push(`Chrome ${st.youtube.chromium_output_latency_ms}ms`);
-      }
-      if (parts.length) {
-        tel.textContent = parts.join(" · ");
-        tel.style.display = "block";
-      } else {
-        tel.style.display = "none";
-      }
     }
     if (st.volume !== null && st.volume !== undefined && !volTimer) {
       const pct = Math.round(st.volume * 100);
@@ -240,8 +176,6 @@ function renderStatus(st) {
     $("volIcon").innerHTML = st.muted ? SVG_VOL_MUTE : SVG_VOL_ON;
   } else {
     card.classList.remove("visible");
-    const tel = $("syncTelemetry");
-    if (tel) tel.style.display = "none";
   }
 
   if (st.logs && st.logs.length) {
@@ -253,7 +187,7 @@ function renderStatus(st) {
 function renderDevices() {
   const container = $("devicesList");
   if (!devices.length) {
-    container.innerHTML = '<div class="empty">Keine Cast-Geräte gefunden</div>';
+    container.innerHTML = '<div class="empty">Keine Geräte gefunden</div>';
     return;
   }
   container.innerHTML = "";
@@ -264,8 +198,8 @@ function renderDevices() {
 
   for (const d of devices) {
     const key = `${d.ip}:${d.port}`;
-    const isSel = key === activeKey;
-    if (isSel) continue;
+    if (key === activeKey) continue;
+
     const btn = document.createElement("button");
     btn.className = "dev-btn";
 
@@ -292,15 +226,13 @@ function renderDevices() {
 
     const state = document.createElement("div");
     state.className = "dev-state";
-    if (isSel) {
-      state.textContent = "Aktiv";
-    } else if (d.volume !== null && d.volume !== undefined) {
+    if (d.volume !== null && d.volume !== undefined) {
       state.textContent = `${Math.round(d.volume * 100)}%`;
     }
 
     btn.appendChild(left);
     btn.appendChild(state);
-    btn.addEventListener("click", () => (isSel ? stopCast() : startCast(d)));
+    btn.addEventListener("click", () => startCast(d));
     container.appendChild(btn);
   }
 }
@@ -310,9 +242,10 @@ async function fetchStatus() {
     const r = await fetch(`${API}/api/status`);
     renderStatus(await r.json());
   } catch (_e) {
+    $("statusDot").className = "dot err";
+    $("statusText").className = "status-txt err";
     $("statusText").textContent = "Offline";
-    $("statusPill").className = "status-pill err";
-    showError("Daemon nicht erreichbar (systemctl --user start helium-cast.service)");
+    showError("Daemon nicht erreichbar");
   }
 }
 
@@ -332,12 +265,14 @@ async function fetchDevices() {
 
 async function startCast(d) {
   showError("");
-  $("statusText").textContent = "Verbindet";
-  $("statusPill").className = "status-pill busy";
+  $("statusDot").className = "dot busy";
+  $("statusText").className = "status-txt busy";
+  $("statusText").textContent = "Verbindet…";
   try {
     const r = await fetch(`${API}/api/cast`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      // Omit latency_ms so daemon picks optimal buffer automatically (40ms speaker, 100ms group)
       body: JSON.stringify({
         ip: d.ip,
         port: d.port,
@@ -345,7 +280,6 @@ async function startCast(d) {
         model: d.model || "",
         is_group: !!d.is_group,
         mode: selectedMode,
-        latency_ms: selectedLatency,
       }),
     });
     renderStatus(await r.json());
@@ -398,7 +332,6 @@ $("muteBtn").addEventListener("click", async () => {
 });
 
 setMode(selectedMode, false);
-setLatency(selectedLatency, false);
 setSyncUI(selectedSync);
 fetchStatus();
 fetchDevices();
