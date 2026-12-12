@@ -1,11 +1,23 @@
 {
   "manifest_version": 3,
   "name": "Helium Cast Audio",
-  "version": "1.0.0",
-  "description": "Streamt Helium- oder PC-Audio per Google Cast an Nest-Lautsprecher & Gruppen (über lokalen PipeWire-Daemon).",
+  "version": "1.1.0",
+  "description": "Streamt Helium- oder PC-Audio per Google Cast an Nest-Lautsprecher & Gruppen mit präzisem YouTube A/V-Sync.",
   "permissions": [],
   "host_permissions": [
     "http://127.0.0.1:18475/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*"
+      ],
+      "js": [
+        "youtube_sync.js"
+      ],
+      "run_at": "document_idle"
+    }
   ],
   "action": {
     "default_title": "Helium Cast Audio",

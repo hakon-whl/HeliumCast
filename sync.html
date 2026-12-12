@@ -85,7 +85,7 @@
       </div>
     </div>
 
-    <input id="syncSlider" class="slider" type="range" min="0" max="1500" step="10" value="220">
+    <input id="syncSlider" class="slider" type="range" min="0" max="1500" step="5" value="280">
 
     <div class="row">
       <div class="btn-row">
@@ -116,7 +116,7 @@ function setMsg(text, cls = "") {
 }
 
 function updateUI(ms) {
-  syncMs = Math.max(0, Math.min(1500, Math.round(ms / 10) * 10));
+  syncMs = Math.max(0, Math.min(1500, Math.round(ms / 5) * 5));
   $("syncSlider").value = syncMs;
   $("syncVal").textContent = `${syncMs} ms`;
 }
@@ -157,7 +157,8 @@ $("resyncBtn").addEventListener("click", () => {
   const wasPlaying = !v.paused;
   v.pause();
   setTimeout(() => {
-    v.currentTime = v.currentTime;
+    const t = v.currentTime;
+    v.currentTime = t > 0.05 ? t - 0.02 : t + 0.02;
     if (wasPlaying) v.play().catch(() => {});
   }, 180);
 });

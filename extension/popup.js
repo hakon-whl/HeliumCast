@@ -1,8 +1,8 @@
 const API = "http://127.0.0.1:18475";
 
 let selectedMode = localStorage.getItem("helium_cast_mode") || "helium";
-let selectedLatency = Number(localStorage.getItem("helium_cast_latency") || 20);
-let selectedSync = Number(localStorage.getItem("helium_cast_sync") || 150);
+let selectedLatency = Number(localStorage.getItem("helium_cast_latency") || 40);
+let selectedSync = Number(localStorage.getItem("helium_cast_sync") || 280);
 let currentStatus = null;
 let devices = [];
 let volTimer = null;
@@ -37,11 +37,12 @@ function setMode(m, persist = true) {
 }
 
 function setLatency(ms, reconnect = true) {
-  selectedLatency = [20, 40, 100].includes(ms) ? ms : 20;
+  selectedLatency = [20, 40, 100, 200].includes(ms) ? ms : 40;
   localStorage.setItem("helium_cast_latency", String(selectedLatency));
   $("lat20").classList.toggle("active", selectedLatency === 20);
   $("lat40").classList.toggle("active", selectedLatency === 40);
   $("lat100").classList.toggle("active", selectedLatency === 100);
+  $("lat200").classList.toggle("active", selectedLatency === 200);
   if (reconnect && currentStatus && currentStatus.casting && currentStatus.device) {
     startCast(currentStatus.device);
   }
@@ -58,6 +59,7 @@ $("modeSystem").addEventListener("click", () => setMode("system"));
 $("lat20").addEventListener("click", () => setLatency(20));
 $("lat40").addEventListener("click", () => setLatency(40));
 $("lat100").addEventListener("click", () => setLatency(100));
+$("lat200").addEventListener("click", () => setLatency(200));
 
 $("syncSlider").addEventListener("input", (e) => {
   const ms = Number(e.target.value);
@@ -208,6 +210,28 @@ function renderStatus(st) {
     if (st.av_sync_ms !== null && st.av_sync_ms !== undefined && !syncTimer) {
       setSyncUI(st.av_sync_ms);
     }
+    const tel = $("syncTelemetry");
+    if (tel) {
+      const parts = [];
+      if (st.hardware_base_ms !== null && st.hardware_base_ms !== undefined) {
+        parts.push(`Basis ${st.hardware_base_ms}ms + ${st.receiver_delay_ms || st.target_delay_ms}ms`);
+      }
+      if (st.rtt_ms !== null && st.rtt_ms !== undefined) {
+        parts.push(`RTT ${st.rtt_ms}ms`);
+      }
+      if (st.youtube && st.youtube.display_lag_ms != null) {
+        parts.push(`YT Display ${Math.round(st.youtube.display_lag_ms)}ms`);
+      }
+      if (st.youtube && st.youtube.chromium_output_latency_ms != null) {
+        parts.push(`Chrome ${st.youtube.chromium_output_latency_ms}ms`);
+      }
+      if (parts.length) {
+        tel.textContent = parts.join(" · ");
+        tel.style.display = "block";
+      } else {
+        tel.style.display = "none";
+      }
+    }
     if (st.volume !== null && st.volume !== undefined && !volTimer) {
       const pct = Math.round(st.volume * 100);
       $("volSlider").value = pct;
@@ -216,6 +240,8 @@ function renderStatus(st) {
     $("volIcon").innerHTML = st.muted ? SVG_VOL_MUTE : SVG_VOL_ON;
   } else {
     card.classList.remove("visible");
+    const tel = $("syncTelemetry");
+    if (tel) tel.style.display = "none";
   }
 
   if (st.logs && st.logs.length) {

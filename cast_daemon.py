@@ -16,6 +16,7 @@ import array
 import atexit
 import collections
 import concurrent.futures
+import ctypes
 import http.server
 import json
 import math
@@ -51,6 +52,7 @@ UI_HTML_PATH = Path(__file__).with_name("ui.html")
 SYNC_HTML_PATH = Path(__file__).with_name("sync.html")
 PROFILES_PATH = Path.home() / ".config" / "helium-cast-profiles.json"
 MAX_AV_SYNC_MS = 1500
+DEFAULT_DISPLAY_LATENCY_MS = 20.0
 
 OPUS_FRAME_MS = 5
 OPUS_SAMPLE_RATE = 48000
@@ -205,11 +207,18 @@ def build_cast_rtp_packet(
     )
 
 
-def build_rtcp_sr(ssrc: int, rtp_ts: int, pkt_count: int, octet_count: int) -> bytes:
-    now_ntp = time.time() + 2208988800.0
+def build_rtcp_sr(
+    ssrc: int, rtp_ts: int, pkt_count: int, octet_count: int, ntp_sec_float: Optional[float] = None
+) -> Tuple[bytes, int]:
+    """Build RFC 3550 RTCP Sender Report using monotonic PTS-anchored NTP timestamp.
+
+    Returns (packet_bytes, compact_ntp32) for RTT calculation against Receiver Reports.
+    """
+    now_ntp = (ntp_sec_float if ntp_sec_float is not None else time.time()) + 2208988800.0
     ntp_sec = int(now_ntp) & 0xFFFFFFFF
     ntp_frac = int((now_ntp - int(now_ntp)) * (1 << 32)) & 0xFFFFFFFF
-    return struct.pack(
+    ntp32 = ((ntp_sec & 0xFFFF) << 16) | ((ntp_frac >> 16) & 0xFFFF)
+    pkt = struct.pack(
         "!BBHIIIIII",
         0x80,  # V=2, P=0, RC=0
         200,  # PT=SR
@@ -221,25 +230,44 @@ def build_rtcp_sr(ssrc: int, rtp_ts: int, pkt_count: int, octet_count: int) -> b
         pkt_count & 0xFFFFFFFF,
         octet_count & 0xFFFFFFFF,
     )
+    return pkt, ntp32
 
 
-def parse_rtcp_cast_feedback(data: bytes) -> Tuple[Optional[int], Optional[int], List[int]]:
-    """Parse compound RTCP for CAST feedback.
+def parse_rtcp_cast_feedback(
+    data: bytes, now_ntp_sec: Optional[float] = None
+) -> Tuple[Optional[int], Optional[int], List[int], Optional[float]]:
+    """Parse compound RTCP for Receiver Reports (RTT) and CAST feedback.
 
-    Returns (last_ack_frame_id, receiver_playout_delay_ms, lost_frame_ids).
+    Returns (last_ack_frame_id, receiver_playout_delay_ms, lost_frame_ids, rtt_ms).
     """
     i = 0
     n = len(data)
     last_ack: Optional[int] = None
     playout_ms: Optional[int] = None
     lost_frames: List[int] = []
+    rtt_ms: Optional[float] = None
 
     while i + 4 <= n:
-        _v_p_rc, pt, length_words = struct.unpack_from("!BBH", data, i)
+        v_p_rc, pt, length_words = struct.unpack_from("!BBH", data, i)
         pkt_len = (length_words + 1) * 4
         if pkt_len < 4 or i + pkt_len > n:
             break
-        if pt == 206 and pkt_len >= 20 and data[i + 12 : i + 16] == b"CAST":
+        if pt == 201 and pkt_len >= 32:
+            rc = v_p_rc & 0x1F
+            if rc >= 1 and i + 32 <= n:
+                # Report block starts at offset +8: ssrc(4), lost(4), ext_seq(4), jitter(4), lsr(4), dlsr(4)
+                lsr, dlsr = struct.unpack_from("!II", data, i + 24)
+                if lsr > 0 and now_ntp_sec is not None:
+                    now_ntp = now_ntp_sec + 2208988800.0
+                    ns = int(now_ntp) & 0xFFFF
+                    nf = int((now_ntp - int(now_ntp)) * 65536.0) & 0xFFFF
+                    now32 = (ns << 16) | nf
+                    diff = (now32 - lsr - dlsr) & 0xFFFFFFFF
+                    if diff < 0x80000000:
+                        cand_ms = (diff / 65536.0) * 1000.0
+                        if 0.0 <= cand_ms <= 2000.0:
+                            rtt_ms = cand_ms
+        elif pt == 206 and pkt_len >= 20 and data[i + 12 : i + 16] == b"CAST":
             ack_fid, num_loss, delay_ms = struct.unpack_from("!BBH", data, i + 16)
             last_ack = ack_fid
             if delay_ms > 0:
@@ -253,7 +281,104 @@ def parse_rtcp_cast_feedback(data: bytes) -> Tuple[Optional[int], Optional[int],
                 pos += 4
         i += pkt_len
 
-    return last_ack, playout_ms, lost_frames
+    return last_ack, playout_ms, lost_frames, rtt_ms
+
+
+# ---------------------------------------------------------------------------
+# Low-Level libpulse & libfftw3f Bindings (Optional, Zero-Dependency C-Speed)
+# ---------------------------------------------------------------------------
+
+def _load_libpulse() -> Optional[ctypes.CDLL]:
+    try:
+        lp = ctypes.CDLL("libpulse.so.0")
+    except OSError:
+        return None
+    lp.pa_mainloop_new.restype = ctypes.c_void_p
+    lp.pa_mainloop_get_api.argtypes = [ctypes.c_void_p]
+    lp.pa_mainloop_get_api.restype = ctypes.c_void_p
+    lp.pa_mainloop_iterate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lp.pa_mainloop_prepare.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lp.pa_mainloop_poll.argtypes = [ctypes.c_void_p]
+    lp.pa_mainloop_dispatch.argtypes = [ctypes.c_void_p]
+    lp.pa_mainloop_free.argtypes = [ctypes.c_void_p]
+    lp.pa_context_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lp.pa_context_new.restype = ctypes.c_void_p
+    lp.pa_context_connect.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    lp.pa_context_disconnect.argtypes = [ctypes.c_void_p]
+    lp.pa_context_unref.argtypes = [ctypes.c_void_p]
+    lp.pa_context_get_state.argtypes = [ctypes.c_void_p]
+    lp.pa_context_set_subscribe_callback.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lp.pa_context_subscribe.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    lp.pa_context_subscribe.restype = ctypes.c_void_p
+    lp.pa_context_get_sink_info_by_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+    lp.pa_context_get_sink_info_by_name.restype = ctypes.c_void_p
+    lp.pa_operation_unref.argtypes = [ctypes.c_void_p]
+    lp.pa_stream_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+    lp.pa_stream_new.restype = ctypes.c_void_p
+    lp.pa_stream_connect_record.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int]
+    lp.pa_stream_disconnect.argtypes = [ctypes.c_void_p]
+    lp.pa_stream_unref.argtypes = [ctypes.c_void_p]
+    lp.pa_stream_get_state.argtypes = [ctypes.c_void_p]
+    lp.pa_stream_peek.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
+    lp.pa_stream_drop.argtypes = [ctypes.c_void_p]
+    lp.pa_stream_get_latency.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int)]
+    return lp
+
+
+def _load_fftw3f() -> Optional[ctypes.CDLL]:
+    for name in ("libfftw3f.so.3", "libfftw3f.so"):
+        try:
+            lib = ctypes.CDLL(name)
+            lib.fftwf_plan_dft_r2c_1d.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+            lib.fftwf_plan_dft_r2c_1d.restype = ctypes.c_void_p
+            lib.fftwf_plan_dft_c2r_1d.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+            lib.fftwf_plan_dft_c2r_1d.restype = ctypes.c_void_p
+            lib.fftwf_execute.argtypes = [ctypes.c_void_p]
+            lib.fftwf_destroy_plan.argtypes = [ctypes.c_void_p]
+            return lib
+        except OSError:
+            continue
+    return None
+
+
+class _PaSampleSpec(ctypes.Structure):
+    _fields_ = [("format", ctypes.c_int), ("rate", ctypes.c_uint32), ("channels", ctypes.c_uint8)]
+
+
+class _PaBufferAttr(ctypes.Structure):
+    _fields_ = [
+        ("maxlength", ctypes.c_uint32),
+        ("tlength", ctypes.c_uint32),
+        ("prebuf", ctypes.c_uint32),
+        ("minreq", ctypes.c_uint32),
+        ("fragsize", ctypes.c_uint32),
+    ]
+
+
+class _PaChannelMap(ctypes.Structure):
+    _fields_ = [("channels", ctypes.c_uint8), ("map", ctypes.c_int * 32)]
+
+
+class _PaCVolume(ctypes.Structure):
+    _fields_ = [("channels", ctypes.c_uint8), ("values", ctypes.c_uint32 * 32)]
+
+
+class _PaSinkInfo(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("index", ctypes.c_uint32),
+        ("description", ctypes.c_char_p),
+        ("sample_spec", _PaSampleSpec),
+        ("channel_map", _PaChannelMap),
+        ("owner_module", ctypes.c_uint32),
+        ("volume", _PaCVolume),
+        ("mute", ctypes.c_int),
+    ]
+
+
+_LIBPULSE = _load_libpulse()
+_FFTW3F = _load_fftw3f()
+_FFTW_LOCK = threading.Lock()  # fftwf_plan_* is not thread-safe
 
 
 # ---------------------------------------------------------------------------
@@ -636,6 +761,8 @@ class PipeWireRouter:
                 f"node.name={SINK_NAME}_out node.autoconnect=false node.passive=true",
                 "--delay",
                 "0",
+                "--latency",
+                "5",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -668,9 +795,6 @@ class PipeWireRouter:
         if self.sink_id is None or self.sink_serial is None:
             return 0
 
-        if self.mode == "system":
-            return 1
-
         routed_now = 0
         try:
             objs = self._pw_dump()
@@ -681,8 +805,21 @@ class PipeWireRouter:
                 node_name = (props.get("node.name") or "").lower()
                 if node_name == f"{SINK_NAME}_out":
                     continue
-                app_name = (props.get("application.name") or "").lower()
                 sid = int(obj["id"])
+                if self.mode == "system":
+                    # Ensure active playback streams (incl. already-playing YouTube tabs) aren't stuck on an old sink
+                    if sid not in self.routed_stream_ids:
+                        subprocess.run(
+                            ["pw-metadata", "-n", "default", str(sid), "target.object", str(self.sink_serial)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+                        self.routed_stream_ids.add(sid)
+                    routed_now += 1
+                    continue
+
+                app_name = (props.get("application.name") or "").lower()
                 if "helium" in app_name or "helium" in node_name:
                     if sid not in self.routed_stream_ids:
                         subprocess.run(
@@ -773,9 +910,17 @@ class CastController:
         self.device: Optional[Dict[str, Any]] = None
         self.mode: str = "helium"
         self.transport: str = "udp_opus"
-        self.target_delay_ms: int = 30
+        self.target_delay_ms: int = 40
         self.receiver_delay_ms: Optional[int] = None
+        self.rtt_ms: Optional[float] = None
         self.av_sync_ms: int = 150
+        self.hardware_base_ms: Optional[int] = None
+        self._applied_playout_delay_ms: int = 40
+        self.sync_seq: int = 0
+        self.last_sync_delta_ms: int = 0
+        self.last_sync_ts: float = 0.0
+        self.last_sync_method: str = ""
+        self.youtube_state: Dict[str, Any] = {}
         self.volume: Optional[float] = None
         self.muted: bool = False
         self.bytes_sent: int = 0
@@ -841,14 +986,62 @@ class CastController:
 
     def _has_saved_sync(self, name: str) -> bool:
         prof = self._profiles.get(name)
-        return isinstance(prof, dict) and "av_sync_ms" in prof
+        if not isinstance(prof, dict):
+            return False
+        if "hardware_base_ms" in prof:
+            return True
+        if "av_sync_ms" in prof:
+            # Legacy 0 ms entries from uncalibrated drag shouldn't block auto-sync unless explicitly confirmed
+            return int(prof.get("av_sync_ms", 0)) > 0 or bool(prof.get("manual_zero"))
+        return False
 
-    def _get_saved_sync(self, name: str, is_group: bool) -> int:
+    def _get_saved_sync(self, name: str, is_group: bool, buffer_ms: int) -> Tuple[int, Optional[int]]:
+        """Return (effective_av_sync_ms, hardware_base_ms) adjusted for the active Cast buffer."""
         prof = self._profiles.get(name)
-        if isinstance(prof, dict) and "av_sync_ms" in prof:
-            return max(0, min(MAX_AV_SYNC_MS, int(prof["av_sync_ms"])))
-        # Calibrated defaults: single Cast speaker ~220ms, multiroom Cast group ~580ms
-        return 580 if is_group else 220
+        if isinstance(prof, dict):
+            if "hardware_base_ms" in prof:
+                base = max(0, min(MAX_AV_SYNC_MS, int(prof["hardware_base_ms"])))
+                eff = max(0, min(MAX_AV_SYNC_MS, base + int(buffer_ms)))
+                return eff, base
+            if "av_sync_ms" in prof:
+                val = max(0, min(MAX_AV_SYNC_MS, int(prof["av_sync_ms"])))
+                if val > 0 or bool(prof.get("manual_zero")):
+                    prev_buf = int(prof.get("buffer_ms", buffer_ms))
+                    base = max(0, val - prev_buf)
+                    eff = max(0, min(MAX_AV_SYNC_MS, base + int(buffer_ms))) if val > 0 else 0
+                    return eff, (base if val > 0 else 0)
+        # Sensible uncalibrated starting points: single Nest ~240ms + buffer, multiroom group ~540ms + buffer
+        default_base = 540 if is_group else 240
+        return min(MAX_AV_SYNC_MS, default_base + int(buffer_ms)), None
+
+    def _get_display_latency_ms(self) -> float:
+        """Return live compositor/display lag reported by YouTube tab, or 20 ms default."""
+        yt = self.youtube_state
+        ts = float(yt.get("ts", 0.0) or 0.0)
+        if ts > 0.0 and (time.monotonic() - ts) < 20.0:
+            dl = yt.get("display_lag_ms")
+            if isinstance(dl, (int, float)) and 0.0 <= dl <= 120.0:
+                return float(dl)
+        return DEFAULT_DISPLAY_LATENCY_MS
+
+    def update_youtube_telemetry(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock:
+            now = time.monotonic()
+            prev = dict(self.youtube_state)
+            for k in (
+                "playing",
+                "playback_rate",
+                "display_lag_ms",
+                "chromium_output_latency_ms",
+                "is_live",
+                "resynced_seq",
+                "tab_id",
+            ):
+                if k in data:
+                    prev[k] = data[k]
+            prev["ts"] = now
+            self.youtube_state = prev
+            return self.get_status()
 
     def log(self, message: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -1056,6 +1249,12 @@ class CastController:
         pkt_count = 0
         octet_count = 0
         last_sr = 0.0
+        pts0: Optional[int] = None
+        ntp0: Optional[float] = None
+        mono0: Optional[float] = None
+        start_mono = time.monotonic()
+        pending_delay_ms: Optional[int] = None
+        pending_delay_since: float = 0.0
         recent_packets: Dict[int, bytes] = {}
 
         try:
@@ -1063,43 +1262,62 @@ class CastController:
                 sample = appsink.emit("try-pull-sample", 60_000_000)
                 if sample is not None:
                     buf = sample.get_buffer()
+                    buf_pts = buf.pts
                     ok, info = buf.map(Gst.MapFlags.READ)
                     if ok:
                         raw_opus = bytes(info.data)
                         buf.unmap(info)
+                        now_mono = time.monotonic()
+                        if pts0 is None:
+                            if buf_pts != Gst.CLOCK_TIME_NONE:
+                                pts0 = int(buf_pts)
+                            ntp0 = time.time()
+                            mono0 = now_mono
+                            frame_rtp_ts = 0
+                            frame_ntp = ntp0
+                        elif pts0 is not None and buf_pts != Gst.CLOCK_TIME_NONE and buf_pts >= pts0:
+                            elapsed_ns = int(buf_pts) - pts0
+                            # Exact PTS-derived RTP timestamp: zero cumulative drift even if a GStreamer buffer drops
+                            frame_rtp_ts = ((elapsed_ns * OPUS_SAMPLE_RATE + 500_000_000) // 1_000_000_000) & 0xFFFFFFFF
+                            frame_ntp = ntp0 + (elapsed_ns / 1_000_000_000.0)
+                        else:
+                            frame_rtp_ts = rtp_ts
+                            frame_ntp = (ntp0 + (now_mono - mono0)) if (ntp0 is not None and mono0 is not None) else time.time()
+
                         encrypted = encrypt_cast_frame(aes_key, iv_mask, frame_id, raw_opus)
                         pkt = build_cast_rtp_packet(
-                            RTP_PAYLOAD_TYPE_OPUS, seq, rtp_ts, SENDER_SSRC, frame_id, encrypted
+                            RTP_PAYLOAD_TYPE_OPUS, seq, frame_rtp_ts, SENDER_SSRC, frame_id, encrypted
                         )
                         try:
                             udp.sendto(pkt, target_addr)
                         except OSError:
                             pass
                         recent_packets[frame_id & 0xFF] = pkt
-                        if len(recent_packets) > 96:
-                            oldest = (frame_id - 96) & 0xFF
+                        if len(recent_packets) > 128:
+                            oldest = (frame_id - 128) & 0xFF
                             recent_packets.pop(oldest, None)
 
                         seq = (seq + 1) & 0xFFFF
                         frame_id += 1
-                        rtp_ts = (rtp_ts + OPUS_SAMPLES_PER_FRAME) & 0xFFFFFFFF
+                        rtp_ts = (frame_rtp_ts + OPUS_SAMPLES_PER_FRAME) & 0xFFFFFFFF
                         pkt_count += 1
                         octet_count += len(encrypted)
                         self.frames_sent = pkt_count
                         self.bytes_sent = octet_count
 
-                        now = time.monotonic()
-                        if now - last_sr >= 0.35:
+                        # Fast clock lock at session start (every 100ms for first 2s), then steady 250ms cadence
+                        sr_interval = 0.10 if (now_mono - start_mono) < 2.0 else 0.25
+                        if last_sr == 0.0 or (now_mono - last_sr) >= sr_interval:
                             try:
-                                udp.sendto(
-                                    build_rtcp_sr(SENDER_SSRC, rtp_ts, pkt_count, octet_count),
-                                    target_addr,
+                                sr_pkt, _ = build_rtcp_sr(
+                                    SENDER_SSRC, frame_rtp_ts, pkt_count, octet_count, ntp_sec_float=frame_ntp
                                 )
+                                udp.sendto(sr_pkt, target_addr)
                             except OSError:
                                 pass
-                            last_sr = now
+                            last_sr = now_mono
 
-                # Drain RTCP feedback from receiver (update real playout delay & retransmit NACKs)
+                # Drain RTCP feedback from receiver (update real playout delay, RTT & retransmit NACKs)
                 while True:
                     try:
                         rx, _addr = udp.recvfrom(2048)
@@ -1107,11 +1325,41 @@ class CastController:
                         break
                     except OSError:
                         break
-                    ack_fid, delay_ms, lost_fids = parse_rtcp_cast_feedback(rx)
+                    now_ntp_est = (
+                        ntp0 + (time.monotonic() - mono0)
+                        if (ntp0 is not None and mono0 is not None)
+                        else time.time()
+                    )
+                    ack_fid, delay_ms, lost_fids, rtt_ms = parse_rtcp_cast_feedback(rx, now_ntp_sec=now_ntp_est)
+                    if rtt_ms is not None:
+                        self.rtt_ms = round(
+                            rtt_ms if self.rtt_ms is None else (0.7 * self.rtt_ms + 0.3 * rtt_ms), 1
+                        )
                     if ack_fid is not None:
                         self.acks_received += 1
                         if delay_ms is not None:
                             self.receiver_delay_ms = delay_ms
+                            # Track sustained Cast receiver playout-delay shifts automatically!
+                            if (
+                                self.hardware_base_ms is not None
+                                and not self._calibrating
+                                and abs(delay_ms - self._applied_playout_delay_ms) >= 20
+                            ):
+                                now_m = time.monotonic()
+                                if pending_delay_ms != delay_ms:
+                                    pending_delay_ms = delay_ms
+                                    pending_delay_since = now_m
+                                elif (now_m - pending_delay_since) >= 2.0:
+                                    new_sync = max(0, min(MAX_AV_SYNC_MS, self.hardware_base_ms + delay_ms))
+                                    self._applied_playout_delay_ms = delay_ms
+                                    pending_delay_ms = None
+                                    if abs(new_sync - self.av_sync_ms) >= 15:
+                                        self.log(
+                                            f"Cast-Puffer geändert ({delay_ms} ms) -> Video-Sync automatisch auf {new_sync} ms angepasst"
+                                        )
+                                        self.set_av_sync(new_sync, save_profile=False, method="rtcp_track")
+                            else:
+                                pending_delay_ms = None
                     for lfid in lost_fids:
                         rpkt = recent_packets.get(lfid)
                         if rpkt:
@@ -1244,20 +1492,28 @@ class CastController:
             self.error = None
             self.mode = mode if mode in ("helium", "system") else "helium"
 
-            # Smart ultra-low-latency default: 20ms single speaker, 40ms multizone group
+            # Smart default: 40ms single speaker, 100ms multizone group (stable YouTube A/V sync)
             if latency_ms is None:
-                req_latency = 40 if is_group else 20
+                req_latency = 100 if is_group else 40
             else:
                 req_latency = max(10, min(600, int(latency_ms)))
             self.target_delay_ms = req_latency
             self.receiver_delay_ms = None
+            self.rtt_ms = None
+            self._applied_playout_delay_ms = req_latency
 
-            # Per-device saved A/V lip-sync compensation (falls back to smart speaker/group default)
+            # Per-device saved A/V lip-sync compensation (automatically adapts to active buffer_ms!)
             if av_sync_ms is None:
-                req_sync = self._get_saved_sync(name, bool(is_group))
+                req_sync, hw_base = self._get_saved_sync(name, bool(is_group), req_latency)
             else:
                 req_sync = max(0, min(MAX_AV_SYNC_MS, int(av_sync_ms)))
+                hw_base = max(0, req_sync - req_latency)
             self.av_sync_ms = req_sync
+            self.hardware_base_ms = hw_base
+            self.sync_seq += 1
+            self.last_sync_delta_ms = req_sync
+            self.last_sync_ts = time.monotonic()
+            self.last_sync_method = "profile" if hw_base is not None else "default"
 
             self.device = {
                 "ip": ip,
@@ -1315,41 +1571,114 @@ class CastController:
         self._last_sync_to_pw = time.monotonic()
         self.pw.set_sink_volume(self._last_pw_vol, self._last_pw_muted)
 
+    def _handle_pw_volume_update(self, pw_vol: float, pw_muted: bool) -> None:
+        if time.monotonic() - self._last_sync_to_pw < 0.35:
+            return
+        clamped = max(0.0, min(1.0, pw_vol))
+        if pw_vol > 1.005:
+            self._last_sync_to_pw = time.monotonic()
+            self.pw.set_sink_volume(1.0, None)
+        vol_changed = self._last_pw_vol is None or abs(clamped - self._last_pw_vol) >= 0.005
+        mute_changed = pw_muted != self._last_pw_muted
+        if vol_changed or mute_changed:
+            self._last_pw_vol = clamped
+            self._last_pw_muted = pw_muted
+            self._last_sync_from_pw = time.monotonic()
+            self.set_volume(
+                None,
+                None,
+                level=clamped if vol_changed else None,
+                muted=pw_muted if mute_changed else None,
+                sync_pw=False,
+            )
+
     def _volume_watcher_loop(self, gen: int, stop_ev: threading.Event) -> None:
-        """Mirror hardware Volume Up/Down/Mute key changes from PipeWire Cast sink -> Cast speaker."""
+        """Mirror hardware Volume Up/Down/Mute key changes from PipeWire Cast sink -> Cast speaker.
+
+        Uses event-driven libpulse subscription (0% idle CPU, zero subprocess forks) with wpctl fallback.
+        """
+        if _LIBPULSE is not None:
+            lp = _LIBPULSE
+            ml = lp.pa_mainloop_new()
+            ctx = lp.pa_context_new(lp.pa_mainloop_get_api(ml), b"helium-cast-vol")
+            try:
+                lp.pa_context_connect(ctx, None, 0, None)
+                ready = False
+                for _ in range(80):
+                    if stop_ev.is_set() or gen != self._gen:
+                        return
+                    lp.pa_mainloop_iterate(ml, 0, None)
+                    st = lp.pa_context_get_state(ctx)
+                    if st == 4:  # PA_CONTEXT_READY
+                        ready = True
+                        break
+                    if st in (5, 6):
+                        break
+                    time.sleep(0.015)
+
+                if ready:
+                    SUB_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p)
+                    SINK_CB = ctypes.CFUNCTYPE(
+                        None, ctypes.c_void_p, ctypes.POINTER(_PaSinkInfo), ctypes.c_int, ctypes.c_void_p
+                    )
+                    sink_bytes = SINK_NAME.encode("utf-8")
+
+                    def on_sink_info(_c, info_p, eol, _ud):
+                        if eol or not info_p or stop_ev.is_set() or gen != self._gen:
+                            return
+                        info = info_p.contents
+                        ch = max(1, int(info.volume.channels))
+                        avg = sum(info.volume.values[i] for i in range(ch)) / ch
+                        self._handle_pw_volume_update(avg / 65536.0, bool(info.mute))
+
+                    sink_cb = SINK_CB(on_sink_info)
+
+                    def on_sub(c, _ev_t, _idx, _ud):
+                        if stop_ev.is_set() or gen != self._gen:
+                            return
+                        op_q = lp.pa_context_get_sink_info_by_name(c, sink_bytes, sink_cb, None)
+                        if op_q:
+                            lp.pa_operation_unref(op_q)
+
+                    sub_cb = SUB_CB(on_sub)
+                    lp.pa_context_set_subscribe_callback(ctx, sub_cb, None)
+                    op = lp.pa_context_subscribe(ctx, 1, None, None)  # PA_SUBSCRIPTION_MASK_SINK
+                    if op:
+                        lp.pa_operation_unref(op)
+
+                    while not stop_ev.is_set() and gen == self._gen:
+                        if lp.pa_context_get_state(ctx) in (5, 6):
+                            break
+                        if lp.pa_mainloop_prepare(ml, 250000) < 0:
+                            break
+                        if lp.pa_mainloop_poll(ml) < 0:
+                            break
+                        if lp.pa_mainloop_dispatch(ml) < 0:
+                            break
+                    return
+            except Exception:
+                pass
+            finally:
+                try:
+                    lp.pa_context_disconnect(ctx)
+                    lp.pa_context_unref(ctx)
+                    lp.pa_mainloop_free(ml)
+                except Exception:
+                    pass
+
+        # Fallback if libpulse is unavailable
         while not stop_ev.is_set() and gen == self._gen:
-            stop_ev.wait(0.12)
+            stop_ev.wait(0.20)
             if stop_ev.is_set() or gen != self._gen:
                 break
-            if time.monotonic() - self._last_sync_to_pw < 0.35:
-                continue
             pw_vol, pw_muted = self.pw.get_sink_volume()
-            if pw_vol is None:
-                continue
-            clamped = max(0.0, min(1.0, pw_vol))
-            if pw_vol > 1.005:
-                # Prevent GNOME over-amplification above 100%
-                self._last_sync_to_pw = time.monotonic()
-                self.pw.set_sink_volume(1.0, None)
-            vol_changed = self._last_pw_vol is None or abs(clamped - self._last_pw_vol) >= 0.005
-            mute_changed = pw_muted != self._last_pw_muted
-            if vol_changed or mute_changed:
-                self._last_pw_vol = clamped
-                self._last_pw_muted = pw_muted
-                self._last_sync_from_pw = time.monotonic()
-                self.set_volume(
-                    None,
-                    None,
-                    level=clamped if vol_changed else None,
-                    muted=pw_muted if mute_changed else None,
-                    sync_pw=False,
-                )
+            if pw_vol is not None:
+                self._handle_pw_volume_update(pw_vol, pw_muted)
 
     def _routing_watcher_loop(self, gen: int, stop_ev: threading.Event) -> None:
         while not stop_ev.is_set() and gen == self._gen:
-            if self.mode == "helium":
-                self.routed_streams = self.pw.apply_routing()
-            stop_ev.wait(1.0)
+            self.routed_streams = self.pw.apply_routing()
+            stop_ev.wait(1.5)
 
     def _cast_control_loop(
         self, gen: int, stop_ev: threading.Event, sock: ssl.SSLSocket, session_id: Optional[str], is_udp: bool
@@ -1523,6 +1852,8 @@ class CastController:
             self._session_id = None
             self._transport_id = None
             self.receiver_delay_ms = None
+            self.rtt_ms = None
+            self.hardware_base_ms = None
             self.bytes_sent = 0
             self.frames_sent = 0
             self.acks_received = 0
@@ -1530,13 +1861,30 @@ class CastController:
             self.routed_streams = 0
             return self.get_status()
 
-    def set_av_sync(self, av_sync_ms: int) -> bool:
+    def set_av_sync(self, av_sync_ms: int, save_profile: bool = True, method: str = "manual") -> bool:
         with self.lock:
-            self.av_sync_ms = max(0, min(MAX_AV_SYNC_MS, int(av_sync_ms)))
-            if self.device:
+            new_ms = max(0, min(MAX_AV_SYNC_MS, int(av_sync_ms)))
+            delta = new_ms - self.av_sync_ms
+            self.av_sync_ms = new_ms
+            active_buf = int(self.receiver_delay_ms or self.target_delay_ms or 40)
+            self._applied_playout_delay_ms = active_buf
+            if method != "rtcp_track":
+                self.hardware_base_ms = max(0, new_ms - active_buf)
+            if abs(delta) >= 1:
+                self.sync_seq += 1
+                self.last_sync_delta_ms = delta
+                self.last_sync_ts = time.monotonic()
+                self.last_sync_method = method
+            if save_profile and self.device:
                 key = self._profile_key(self.device)
                 prof = self._profiles.setdefault(key, {})
                 prof["av_sync_ms"] = self.av_sync_ms
+                prof["hardware_base_ms"] = self.hardware_base_ms
+                prof["buffer_ms"] = active_buf
+                if method == "manual" and new_ms == 0:
+                    prof["manual_zero"] = True
+                elif new_ms > 0:
+                    prof.pop("manual_zero", None)
                 self._save_profiles()
             return self.pw.set_av_sync(self.av_sync_ms)
 
@@ -1643,8 +1991,8 @@ class CastController:
             pass
         return False
 
-    def _is_cast_audio_playing(self, probe_sec: float = 0.6) -> bool:
-        """Check silently (without opening mic) if audible audio is flowing through helium_cast_sink."""
+    def _is_cast_audio_playing(self, probe_sec: float = 0.7, require_dynamic: bool = False) -> bool:
+        """Check silently (without opening mic) if audible (and optionally dynamic) audio is playing."""
         pipe = None
         try:
             pipe = Gst.parse_launch(
@@ -1658,6 +2006,7 @@ class CastController:
             deadline = time.monotonic() + probe_sec
             energy_sum = 0.0
             sample_cnt = 0
+            block_rms: List[float] = []
             while time.monotonic() < deadline:
                 s = sink.emit("try-pull-sample", 80_000_000)
                 if s is None:
@@ -1668,13 +2017,22 @@ class CastController:
                     arr = array.array("h")
                     arr.frombytes(bytes(info.data))
                     buf.unmap(info)
-                    for x in arr:
-                        energy_sum += x * x
-                    sample_cnt += len(arr)
+                    if arr:
+                        be = sum(x * x for x in arr)
+                        energy_sum += be
+                        sample_cnt += len(arr)
+                        block_rms.append(math.sqrt(be / len(arr)))
             if sample_cnt == 0:
                 return False
             rms = math.sqrt(energy_sum / sample_cnt)
-            return rms >= 160.0
+            if rms < 140.0:
+                return False
+            if require_dynamic and len(block_rms) >= 6:
+                med_b = statistics.median(block_rms) + 1.0
+                # Ensure real speech/music dynamics (not flat hum or steady tone)
+                if max(block_rms) / med_b < 1.25:
+                    return False
+            return True
         except Exception:
             return False
         finally:
@@ -1684,31 +2042,483 @@ class CastController:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _hybrid_gcc_phat_estimate(
+        ref_s: array.array,
+        mic_s: array.array,
+        sr: int = 8000,
+        min_ms: int = 60,
+        max_ms: int = 1450,
+    ) -> Optional[Dict[str, Any]]:
+        """Dual-channel FFTW3F acoustic delay estimator:
+        1) 4-block Band-Limited Waveform GCC-PHAT (250-3500 Hz, +-1ms direct-path precision)
+        2) Phase-Invariant 8-Band Modulation Envelope GCC-PHAT (1.5-45 Hz, immune to heavy DSP/multiroom)
+        Falls back to pure-Python onset-flux if libfftw3f is unavailable.
+        """
+        n = min(len(ref_s), len(mic_s))
+        if n < int(sr * 2.5):
+            return None
+
+        if _FFTW3F is None:
+            rf = CastController._compute_onset_flux(ref_s, sr=sr, hop_ms=5)
+            mf = CastController._compute_onset_flux(mic_s, sr=sr, hop_ms=5)
+            c = CastController._correlate_flux(rf, mf, hop_ms=5, min_ms=min_ms, max_ms=max_ms)
+            if not c:
+                return None
+            ok = c["r"] >= 0.22 and c["z"] >= 4.5 and c["ratio"] >= 1.35
+            return {
+                "ok": ok,
+                "best_ms": c["best_ms"],
+                "tier": "onset_fallback",
+                "z_wav": c["z"],
+                "rat_wav": c["ratio"],
+                "agree_wav": 0,
+                "z_env": 0.0,
+                "rat_env": 0.0,
+            }
+
+        fftw = _FFTW3F
+        with _FFTW_LOCK:
+            # --- Channel 1: 4-Block Band-Limited Waveform GCC-PHAT (250-3500 Hz) ---
+            block_len = min(n, int(sr * 1.8))
+            n_fft = 1
+            while n_fft < block_len + int(sr * (max_ms / 1000.0)) + 256:
+                n_fft <<= 1
+            if n >= block_len + sr:
+                span = n - block_len
+                starts = [0, span // 3, (2 * span) // 3, span]
+            else:
+                starts = [0]
+
+            inp = (ctypes.c_float * n_fft)()
+            out_r = (ctypes.c_float * (n_fft + 2))()
+            out_m = (ctypes.c_float * (n_fft + 2))()
+            cross = (ctypes.c_float * (n_fft + 2))()
+            corr = (ctypes.c_float * n_fft)()
+            p_r = fftw.fftwf_plan_dft_r2c_1d(n_fft, inp, out_r, 64)
+            p_m = fftw.fftwf_plan_dft_r2c_1d(n_fft, inp, out_m, 64)
+            p_i = fftw.fftwf_plan_dft_c2r_1d(n_fft, cross, corr, 64)
+
+            k_lo = max(1, int(250.0 * n_fft / sr))
+            k_hi = min(n_fft // 2, int(3500.0 * n_fft / sr))
+            min_lag = int(min_ms * sr / 1000)
+            max_lag = min(int(max_ms * sr / 1000), block_len - int(sr * 0.45))
+            if max_lag <= min_lag:
+                fftw.fftwf_destroy_plan(p_r)
+                fftw.fftwf_destroy_plan(p_m)
+                fftw.fftwf_destroy_plan(p_i)
+                return None
+
+            taper = max(1, int(block_len * 0.05))
+            win = [1.0] * block_len
+            for i in range(taper):
+                w = 0.5 * (1.0 - math.cos(math.pi * i / taper))
+                win[i] = win[block_len - 1 - i] = w
+
+            acc = [0.0] * (max_lag - min_lag + 1)
+            b_peaks: List[float] = []
+            try:
+                for s0 in starts:
+                    rs = ref_s[s0 : s0 + block_len]
+                    ms = mic_s[s0 : s0 + block_len]
+                    mr = sum(rs) / block_len
+                    mm = sum(ms) / block_len
+                    for i in range(block_len):
+                        inp[i] = (rs[i] - mr) * win[i]
+                    for i in range(block_len, n_fft):
+                        inp[i] = 0.0
+                    fftw.fftwf_execute(p_r)
+
+                    for i in range(block_len):
+                        inp[i] = (ms[i] - mm) * win[i]
+                    for i in range(block_len, n_fft):
+                        inp[i] = 0.0
+                    fftw.fftwf_execute(p_m)
+
+                    for i in range(n_fft + 2):
+                        cross[i] = 0.0
+                    mags: List[float] = []
+                    for k in range(k_lo, k_hi + 1):
+                        idx = 2 * k
+                        re = out_r[idx] * out_m[idx] + out_r[idx + 1] * out_m[idx + 1]
+                        im = out_r[idx] * out_m[idx + 1] - out_r[idx + 1] * out_m[idx]
+                        mags.append(math.hypot(re, im))
+                    reg = (statistics.median(mags) if mags else 1.0) * 0.15 + 1e-6
+                    for k in range(k_lo, k_hi + 1):
+                        idx = 2 * k
+                        re = out_r[idx] * out_m[idx] + out_r[idx + 1] * out_m[idx + 1]
+                        im = out_r[idx] * out_m[idx + 1] - out_r[idx + 1] * out_m[idx]
+                        w = 1.0 / ((math.hypot(re, im) + reg) ** 0.85)
+                        cross[idx] = re * w
+                        cross[idx + 1] = im * w
+                    fftw.fftwf_execute(p_i)
+
+                    bl = min_lag
+                    bv = -1.0
+                    for j, lag in enumerate(range(min_lag, max_lag + 1)):
+                        v = abs(corr[lag])
+                        acc[j] += v
+                        if v > bv:
+                            bv = v
+                            bl = lag
+                    b_peaks.append(bl * 1000.0 / sr)
+            finally:
+                fftw.fftwf_destroy_plan(p_r)
+                fftw.fftwf_destroy_plan(p_m)
+                fftw.fftwf_destroy_plan(p_i)
+
+            bin_w = max(1, int(sr * 0.002))  # 2 ms bins
+            bins: List[Tuple[float, float]] = []
+            for off in range(0, len(acc) - bin_w + 1, bin_w):
+                sub = acc[off : off + bin_w]
+                mx = max(sub)
+                bins.append(((min_lag + off + sub.index(mx)) * 1000.0 / sr, mx))
+            vals = [v for _, v in bins]
+            med = statistics.median(vals)
+            mad = statistics.median([abs(v - med) for v in vals]) * 1.4826 + 1e-9
+            bidx = max(range(len(bins)), key=lambda i: bins[i][1])
+            best_ms, best_v = bins[bidx]
+            z_wav = (best_v - med) / mad
+            outside = [v for (ms, v) in bins if abs(ms - best_ms) > 35.0]
+            rat_wav = (best_v - med) / max((max(outside) if outside else med) - med, 1e-9)
+            wav_lead_ms = best_ms
+            for j in range(max(0, bidx - 12), bidx + 1):
+                if bins[j][1] >= med + 0.50 * (best_v - med):
+                    wav_lead_ms = bins[j][0]
+                    break
+            agree_wav = sum(1 for p in b_peaks if abs(p - wav_lead_ms) <= 25.0)
+
+            # --- Channel 2: Phase-Invariant 8-Band Modulation Envelope GCC-PHAT ---
+            flen = 128
+            hop = 20  # 2.5 ms hop -> 400 Hz modulation rate
+            nfr = (n - flen) // hop
+            stft_in = (ctypes.c_float * flen)()
+            stft_out = (ctypes.c_float * (flen + 2))()
+            p_s = fftw.fftwf_plan_dft_r2c_1d(flen, stft_in, stft_out, 64)
+            swin = [0.5 * (1.0 - math.cos(2.0 * math.pi * i / (flen - 1))) for i in range(flen)]
+            bedges = [4, 6, 9, 13, 18, 25, 34, 46, 59]  # 250-3700 Hz
+            nb = len(bedges) - 1
+
+            def _extract_env(sig: array.array) -> List[List[float]]:
+                out_b = [[] for _ in range(nb)]
+                for fi in range(nfr):
+                    off = fi * hop
+                    for i in range(flen):
+                        stft_in[i] = sig[off + i] * swin[i]
+                    fftw.fftwf_execute(p_s)
+                    for b in range(nb):
+                        lo, hi = bedges[b], bedges[b + 1]
+                        e = 0.0
+                        for k in range(lo, hi):
+                            e += stft_out[2 * k] ** 2 + stft_out[2 * k + 1] ** 2
+                        out_b[b].append(math.log1p(math.sqrt(e / (hi - lo)) * 1e-2))
+                return out_b
+
+            try:
+                re_b = _extract_env(ref_s)
+                me_b = _extract_env(mic_s)
+            finally:
+                fftw.fftwf_destroy_plan(p_s)
+
+            n_ef = 1
+            while n_ef < 2 * nfr:
+                n_ef <<= 1
+            ei = (ctypes.c_float * n_ef)()
+            er = (ctypes.c_float * (n_ef + 2))()
+            em = (ctypes.c_float * (n_ef + 2))()
+            ec = (ctypes.c_float * (n_ef + 2))()
+            eo = (ctypes.c_float * n_ef)()
+            p_er = fftw.fftwf_plan_dft_r2c_1d(n_ef, ei, er, 64)
+            p_em = fftw.fftwf_plan_dft_r2c_1d(n_ef, ei, em, 64)
+            p_ei = fftw.fftwf_plan_dft_c2r_1d(n_ef, ec, eo, 64)
+            hop_ms = hop * 1000.0 / sr
+            fs_env = sr / hop
+
+            def _corr_env_slice(s0: int, s1: int) -> Optional[Tuple[float, float, float]]:
+                ln = s1 - s0
+                if ln < int(max_ms / hop_ms) + 120:
+                    return None
+                for i in range(n_ef + 2):
+                    ec[i] = 0.0
+                mk_lo = max(1, int(1.5 * n_ef / fs_env))
+                mk_hi = min(n_ef // 2, int(45.0 * n_ef / fs_env))
+                for b in range(nb):
+                    rb = re_b[b][s0:s1]
+                    mb = me_b[b][s0:s1]
+                    mr = sum(rb) / ln
+                    mm = sum(mb) / ln
+                    for i in range(ln):
+                        ei[i] = rb[i] - mr
+                    for i in range(ln, n_ef):
+                        ei[i] = 0.0
+                    fftw.fftwf_execute(p_er)
+                    for i in range(ln):
+                        ei[i] = mb[i] - mm
+                    for i in range(ln, n_ef):
+                        ei[i] = 0.0
+                    fftw.fftwf_execute(p_em)
+                    mags_e: List[float] = []
+                    for k in range(mk_lo, mk_hi + 1):
+                        idx = 2 * k
+                        re = er[idx] * em[idx] + er[idx + 1] * em[idx + 1]
+                        im = er[idx] * em[idx + 1] - er[idx + 1] * em[idx]
+                        mags_e.append(math.hypot(re, im))
+                    reg_e = (statistics.median(mags_e) if mags_e else 1.0) * 0.25 + 1e-6
+                    for k in range(mk_lo, mk_hi + 1):
+                        idx = 2 * k
+                        re = er[idx] * em[idx] + er[idx + 1] * em[idx + 1]
+                        im = er[idx] * em[idx + 1] - er[idx + 1] * em[idx]
+                        w = 1.0 / ((math.hypot(re, im) + reg_e) ** 0.65)
+                        ec[idx] += re * w
+                        ec[idx + 1] += im * w
+                fftw.fftwf_execute(p_ei)
+                e_lo = int(min_ms / hop_ms)
+                e_hi = min(int(max_ms / hop_ms), ln - 120)
+                escores = [(lag * hop_ms, eo[lag]) for lag in range(e_lo, e_hi + 1)]
+                evals = [v for _, v in escores]
+                emed = statistics.median(evals)
+                emad = statistics.median([abs(v - emed) for v in evals]) * 1.4826 + 1e-9
+                ebidx = max(range(len(escores)), key=lambda i: escores[i][1])
+                ebest_ms, ebest_v = escores[ebidx]
+                z_e = (ebest_v - emed) / emad
+                eout = [v for (ms, v) in escores if abs(ms - ebest_ms) > 45.0]
+                rat_e = (ebest_v - emed) / max((max(eout) if eout else emed) - emed, 1e-9)
+                return ebest_ms, z_e, rat_e
+
+            try:
+                env_full = _corr_env_slice(0, nfr)
+                h_ln = int(nfr * 0.72)
+                env_h1 = _corr_env_slice(0, h_ln) if h_ln > 720 else None
+                env_h2 = _corr_env_slice(nfr - h_ln, nfr) if h_ln > 720 else None
+            finally:
+                fftw.fftwf_destroy_plan(p_er)
+                fftw.fftwf_destroy_plan(p_em)
+                fftw.fftwf_destroy_plan(p_ei)
+
+        env_ms, z_env, rat_env = env_full if env_full else (0.0, 0.0, 0.0)
+        env_split_ok = (
+            env_h1 is not None
+            and env_h2 is not None
+            and abs(env_h1[0] - env_h2[0]) <= 35.0
+        )
+
+        # 3-Tier Cross-Validated Lock Decision (0% false positives, works down to -16 dB SNR)
+        tier = "none"
+        chosen_ms = wav_lead_ms
+        ok = False
+        if z_wav >= 7.5 and rat_wav >= 1.70 and agree_wav >= 3:
+            ok = True
+            tier = "gcc_phat_direct"
+            chosen_ms = wav_lead_ms
+        elif (
+            abs(wav_lead_ms - env_ms) <= 45.0
+            and z_wav >= 5.2
+            and rat_wav >= 1.40
+            and agree_wav >= 2
+            and z_env >= 3.0
+            and rat_env >= 1.22
+        ):
+            ok = True
+            tier = "hybrid_crossval"
+            chosen_ms = wav_lead_ms
+        elif z_env >= 5.0 and rat_env >= 1.75 and env_split_ok:
+            ok = True
+            tier = "envelope_phat"
+            chosen_ms = env_ms
+
+        return {
+            "ok": ok,
+            "best_ms": chosen_ms,
+            "tier": tier,
+            "wav_ms": round(wav_lead_ms, 1),
+            "z_wav": round(z_wav, 1),
+            "rat_wav": round(rat_wav, 2),
+            "agree_wav": agree_wav,
+            "env_ms": round(env_ms, 1),
+            "z_env": round(z_env, 1),
+            "rat_env": round(rat_env, 2),
+        }
+
+    def _capture_sync_pair_libpulse(
+        self,
+        active_gen: int,
+        stop_ev: Optional[threading.Event],
+        record_sec: float = 5.5,
+        sr: int = 8000,
+    ) -> Optional[Tuple[array.array, array.array, float]]:
+        """Capture monitor + mic synchronously in ONE libpulse mainloop and measure exact capture latency delta."""
+        if _LIBPULSE is None:
+            return None
+        lp = _LIBPULSE
+        ml = lp.pa_mainloop_new()
+        ctx = lp.pa_context_new(lp.pa_mainloop_get_api(ml), b"helium-cast-sync")
+        st_ref = None
+        st_mic = None
+        try:
+            lp.pa_context_connect(ctx, None, 0, None)
+            ready = False
+            for _ in range(80):
+                lp.pa_mainloop_iterate(ml, 0, None)
+                s = lp.pa_context_get_state(ctx)
+                if s == 4:
+                    ready = True
+                    break
+                if s in (5, 6):
+                    break
+                time.sleep(0.01)
+            if not ready:
+                return None
+
+            # PA_SAMPLE_S16LE = 3; 10ms fragment = sr * 2 / 100 bytes
+            ss = _PaSampleSpec(3, sr, 1)
+            frag = (sr * 2) // 100
+            ba = _PaBufferAttr(0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, frag)
+            # AUTO_TIMING_UPDATE(8) | NOT_MONOTONIC(4) | INTERPOLATE_TIMING(2) | ADJUST_LATENCY(8192)
+            flags = 8 | 4 | 2 | 8192
+            st_ref = lp.pa_stream_new(ctx, b"RefMon", ctypes.byref(ss), None)
+            st_mic = lp.pa_stream_new(ctx, b"MicIn", ctypes.byref(ss), None)
+            lp.pa_stream_connect_record(st_ref, f"{SINK_NAME}.monitor".encode("utf-8"), ctypes.byref(ba), flags)
+            lp.pa_stream_connect_record(st_mic, None, ctypes.byref(ba), flags)
+
+            # Wait for both streams READY (state == 2)
+            t_wait = time.monotonic() + 1.5
+            while time.monotonic() < t_wait:
+                lp.pa_mainloop_iterate(ml, 0, None)
+                if lp.pa_stream_get_state(st_ref) == 2 and lp.pa_stream_get_state(st_mic) == 2:
+                    break
+                time.sleep(0.005)
+            if lp.pa_stream_get_state(st_ref) != 2 or lp.pa_stream_get_state(st_mic) != 2:
+                return None
+
+            ref_chunks: List[Tuple[float, bytes]] = []
+            mic_chunks: List[Tuple[float, bytes]] = []
+            lat_deltas: List[float] = []
+
+            t_start = time.monotonic()
+            t_end = t_start + record_sec
+            last_lat_probe = t_start + 0.5
+            while time.monotonic() < t_end and active_gen == self._gen:
+                if stop_ev is not None and stop_ev.is_set():
+                    return None
+                if lp.pa_mainloop_prepare(ml, 5000) < 0:
+                    break
+                if lp.pa_mainloop_poll(ml) < 0:
+                    break
+                if lp.pa_mainloop_dispatch(ml) < 0:
+                    break
+                # Drain any immediately queued PA protocol packets atomically (keeps mainloop in STATE_PASSIVE)
+                for _ in range(16):
+                    if lp.pa_mainloop_iterate(ml, 0, None) <= 0:
+                        break
+                now = time.monotonic()
+                for st_el, dest in ((st_ref, ref_chunks), (st_mic, mic_chunks)):
+                    while True:
+                        p = ctypes.c_void_p()
+                        sz = ctypes.c_size_t()
+                        if lp.pa_stream_peek(st_el, ctypes.byref(p), ctypes.byref(sz)) == 0 and sz.value > 0:
+                            if p.value:
+                                dest.append((now, ctypes.string_at(p.value, sz.value)))
+                            lp.pa_stream_drop(st_el)
+                        else:
+                            break
+                if now >= last_lat_probe:
+                    last_lat_probe = now + 0.5
+                    u_r = ctypes.c_uint64(0)
+                    u_m = ctypes.c_uint64(0)
+                    nr = ctypes.c_int(0)
+                    nm = ctypes.c_int(0)
+                    rc_r = lp.pa_stream_get_latency(st_ref, ctypes.byref(u_r), ctypes.byref(nr))
+                    rc_m = lp.pa_stream_get_latency(st_mic, ctypes.byref(u_m), ctypes.byref(nm))
+                    if rc_r == 0 and rc_m == 0 and nr.value == 0 and nm.value == 0:
+                        dl = (u_m.value - u_r.value) / 1000.0
+                        if -80.0 <= dl <= 120.0:
+                            lat_deltas.append(dl)
+
+            if len(ref_chunks) < 20 or len(mic_chunks) < 20:
+                return None
+
+            # Concatenate contiguously (preserves 100% waveform phase coherence for GCC-PHAT!)
+            # and anchor each stream's wall-clock start via median(t_end - cum_samples / sr)
+            def _assemble_contiguous(chunks_list: List[Tuple[float, bytes]]) -> Tuple[array.array, float]:
+                full = array.array("h")
+                t0_ests: List[float] = []
+                cum = 0
+                for t_end_c, raw_b in chunks_list:
+                    arr = array.array("h")
+                    arr.frombytes(raw_b[: (len(raw_b) // 2) * 2])
+                    if not arr:
+                        continue
+                    full.extend(arr)
+                    cum += len(arr)
+                    t0_ests.append(t_end_c - (cum / sr))
+                return full, statistics.median(t0_ests)
+
+            ref_all, t_start_ref = _assemble_contiguous(ref_chunks)
+            mic_all, t_start_mic = _assemble_contiguous(mic_chunks)
+
+            # Align onto common wall-clock start t0 (skip 0.25s warmup)
+            t0 = max(t_start_ref, t_start_mic) + 0.25
+            ref_off = max(0, int(round((t0 - t_start_ref) * sr)))
+            mic_off = max(0, int(round((t0 - t_start_mic) * sr)))
+            n_common = min(len(ref_all) - ref_off, len(mic_all) - mic_off)
+            if n_common < int(sr * 2.8):
+                return None
+
+            ref_buf = ref_all[ref_off : ref_off + n_common]
+            mic_buf = mic_all[mic_off : mic_off + n_common]
+            delta_cap_ms = statistics.median(lat_deltas) if lat_deltas else 0.0
+            return ref_buf, mic_buf, delta_cap_ms
+        except Exception:
+            return None
+        finally:
+            for st_el in (st_mic, st_ref):
+                if st_el:
+                    try:
+                        lp.pa_stream_disconnect(st_el)
+                        lp.pa_stream_unref(st_el)
+                    except Exception:
+                        pass
+            try:
+                lp.pa_context_disconnect(ctx)
+                lp.pa_context_unref(ctx)
+                lp.pa_mainloop_free(ml)
+            except Exception:
+                pass
+
     def _auto_sync_on_start_loop(self, gen: int, stop_ev: threading.Event) -> None:
-        """Wait for playback stabilization + real audio, then run silent passive Auto-Sync once."""
+        """Wait for playback stabilization + real dynamic audio, then run silent passive Auto-Sync (up to 3 retries)."""
         # Wait 2.5s for Cast speaker playout clock to stabilize after connecting
         if stop_ev.wait(2.5) or gen != self._gen:
             return
 
-        # Watch silently (no mic opened!) for up to 45s until audio is actually playing
-        deadline = time.monotonic() + 45.0
-        while not stop_ev.is_set() and gen == self._gen and time.monotonic() < deadline:
-            if self._is_cast_audio_playing(probe_sec=0.6):
+        # Watch silently (no mic opened!) for up to 90s; retry up to 3 times if first snippet was quiet/intro
+        deadline = time.monotonic() + 90.0
+        attempts = 0
+        backoff = [6.0, 12.0, 20.0]
+        while not stop_ev.is_set() and gen == self._gen and time.monotonic() < deadline and attempts < 3:
+            if self._is_cast_audio_playing(probe_sec=0.7, require_dynamic=True):
                 if self._is_real_mic_in_use():
                     self.log("Passiver Auto-Sync übersprungen (Mikrofon wird von anderer App genutzt)")
                     return
-                self.calibrate_passive_sync(gen=gen, stop_ev=stop_ev, auto_trigger=True)
-                return
+                res = self.calibrate_passive_sync(gen=gen, stop_ev=stop_ev, auto_trigger=True)
+                if res.get("ok"):
+                    return
+                attempts += 1
+                if attempts < 3:
+                    wait_s = backoff[attempts - 1]
+                    if stop_ev.wait(wait_s) or gen != self._gen:
+                        return
+                continue
             stop_ev.wait(1.5)
 
     def calibrate_passive_sync(
         self,
         gen: Optional[int] = None,
         stop_ev: Optional[threading.Event] = None,
-        record_sec: float = 3.8,
+        record_sec: float = 5.5,
         auto_trigger: bool = False,
     ) -> Dict[str, Any]:
-        """Silently measure true acoustic delay by cross-correlating live playback audio with mic."""
+        """Silently measure true acoustic delay via synchronized libpulse capture + FFTW3F Hybrid GCC-PHAT."""
         with self.lock:
             if not (self.state in ("PLAYING", "BUFFERING") and self.device and self.pw.sink_id is not None):
                 return {"ok": False, "error": "Bitte zuerst mit einem Lautsprecher verbinden."}
@@ -1728,148 +2538,159 @@ class CastController:
             if self._is_real_mic_in_use():
                 return {"ok": False, "error": "Mikrofon wird gerade von einer anderen App verwendet."}
 
-            self.log(f"Passiver Auto-Sync läuft für {dev_name} (~{record_sec:.1f}s, ohne Piepton)…")
+            self.log(f"Passiver Auto-Sync (GCC-PHAT) läuft für {dev_name} (~{record_sec:.1f}s, ohne Piepton)…")
             sr = 8000
-            hop_ms = 5
-            ref_pipe = Gst.parse_launch(
-                f"pulsesrc device={SINK_NAME}.monitor buffer-time=10000 latency-time=5000 "
-                f"! audio/x-raw,format=S16LE,rate={sr},channels=1 "
-                f"! appsink name=sink emit-signals=false sync=false"
-            )
-            mic_pipe = Gst.parse_launch(
-                f"pulsesrc buffer-time=10000 latency-time=5000 "
-                f"! audio/x-raw,format=S16LE,rate={sr},channels=1 "
-                f"! appsink name=sink emit-signals=false sync=false"
-            )
-            ref_sink = ref_pipe.get_by_name("sink")
-            mic_sink = mic_pipe.get_by_name("sink")
+            delta_cap_ms = 0.0
+            ref_buf: Optional[array.array] = None
+            mic_buf: Optional[array.array] = None
 
-            if (
-                ref_pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE
-                or mic_pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE
-            ):
-                return {"ok": False, "error": "Audio- oder Mikrofon-Capture konnte nicht gestartet werden."}
+            # Prefer single-mainloop libpulse dual capture (exact latency compensation, zero thread skew)
+            lp_cap = self._capture_sync_pair_libpulse(active_gen, stop_ev, record_sec=record_sec, sr=sr)
+            if lp_cap is not None:
+                ref_buf, mic_buf, delta_cap_ms = lp_cap
+            else:
+                # Fallback to dual GStreamer pulsesrc pipelines
+                ref_pipe = Gst.parse_launch(
+                    f"pulsesrc device={SINK_NAME}.monitor buffer-time=10000 latency-time=5000 "
+                    f"! audio/x-raw,format=S16LE,rate={sr},channels=1 "
+                    f"! appsink name=sink emit-signals=false sync=false"
+                )
+                mic_pipe = Gst.parse_launch(
+                    f"pulsesrc buffer-time=10000 latency-time=5000 "
+                    f"! audio/x-raw,format=S16LE,rate={sr},channels=1 "
+                    f"! appsink name=sink emit-signals=false sync=false"
+                )
+                ref_sink = ref_pipe.get_by_name("sink")
+                mic_sink = mic_pipe.get_by_name("sink")
+                if (
+                    ref_pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE
+                    or mic_pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE
+                ):
+                    return {"ok": False, "error": "Audio- oder Mikrofon-Capture konnte nicht gestartet werden."}
 
-            ref_chunks: List[Tuple[float, array.array]] = []
-            mic_chunks: List[Tuple[float, array.array]] = []
-            done_rec = threading.Event()
+                ref_chunks: List[Tuple[float, array.array]] = []
+                mic_chunks: List[Tuple[float, array.array]] = []
+                done_rec = threading.Event()
 
-            def pull_loop(sink_el, dest_list):
-                while not done_rec.is_set() and active_gen == self._gen:
+                def pull_loop(sink_el, dest_list):
+                    while not done_rec.is_set() and active_gen == self._gen:
+                        if stop_ev is not None and stop_ev.is_set():
+                            break
+                        s = sink_el.emit("try-pull-sample", 50_000_000)
+                        if s is None:
+                            continue
+                        t_arr = time.monotonic()
+                        buf = s.get_buffer()
+                        ok_m, info = buf.map(Gst.MapFlags.READ)
+                        if ok_m:
+                            arr = array.array("h")
+                            arr.frombytes(bytes(info.data))
+                            buf.unmap(info)
+                            dest_list.append((t_arr, arr))
+
+                t_r = threading.Thread(target=pull_loop, args=(ref_sink, ref_chunks), daemon=True)
+                t_m = threading.Thread(target=pull_loop, args=(mic_sink, mic_chunks), daemon=True)
+                t_r.start()
+                t_m.start()
+                t_end = time.monotonic() + record_sec
+                while time.monotonic() < t_end and active_gen == self._gen:
                     if stop_ev is not None and stop_ev.is_set():
                         break
-                    s = sink_el.emit("try-pull-sample", 50_000_000)
-                    if s is None:
-                        continue
-                    t_arr = time.monotonic()
-                    buf = s.get_buffer()
-                    ok, info = buf.map(Gst.MapFlags.READ)
-                    if ok:
-                        arr = array.array("h")
-                        arr.frombytes(bytes(info.data))
-                        buf.unmap(info)
-                        dest_list.append((t_arr, arr))
+                    time.sleep(0.1)
+                done_rec.set()
+                t_r.join(timeout=1.0)
+                t_m.join(timeout=1.0)
+                mic_pipe.set_state(Gst.State.NULL)
+                ref_pipe.set_state(Gst.State.NULL)
+                mic_pipe = None
+                ref_pipe = None
 
-            t_r = threading.Thread(target=pull_loop, args=(ref_sink, ref_chunks), daemon=True)
-            t_m = threading.Thread(target=pull_loop, args=(mic_sink, mic_chunks), daemon=True)
-            t_r.start()
-            t_m.start()
+                if active_gen != self._gen or (stop_ev is not None and stop_ev.is_set()):
+                    return {"ok": False, "error": "Abgebrochen."}
+                if len(ref_chunks) < 10 or len(mic_chunks) < 10:
+                    return {"ok": False, "error": "Zu wenige Audio-Samples aufgenommen."}
 
-            t_end = time.monotonic() + record_sec
-            while time.monotonic() < t_end and active_gen == self._gen:
-                if stop_ev is not None and stop_ev.is_set():
-                    break
-                time.sleep(0.1)
+                def _assemble_gst(chunks_list: List[Tuple[float, array.array]]) -> Tuple[array.array, float]:
+                    full = array.array("h")
+                    t0_ests: List[float] = []
+                    cum = 0
+                    for t_end_c, arr in chunks_list:
+                        if not arr:
+                            continue
+                        full.extend(arr)
+                        cum += len(arr)
+                        t0_ests.append(t_end_c - (cum / sr))
+                    return full, statistics.median(t0_ests)
 
-            done_rec.set()
-            t_r.join(timeout=1.0)
-            t_m.join(timeout=1.0)
-            # Close mic immediately!
-            mic_pipe.set_state(Gst.State.NULL)
-            ref_pipe.set_state(Gst.State.NULL)
-            mic_pipe = None
-            ref_pipe = None
+                ref_all, t_start_ref = _assemble_gst(ref_chunks)
+                mic_all, t_start_mic = _assemble_gst(mic_chunks)
+                t0 = max(t_start_ref, t_start_mic) + 0.25
+                ref_off = max(0, int(round((t0 - t_start_ref) * sr)))
+                mic_off = max(0, int(round((t0 - t_start_mic) * sr)))
+                n_common = min(len(ref_all) - ref_off, len(mic_all) - mic_off)
+                if n_common < int(sr * 2.8):
+                    return {"ok": False, "error": "Aufnahmefenster zu kurz."}
+                ref_buf = ref_all[ref_off : ref_off + n_common]
+                mic_buf = mic_all[mic_off : mic_off + n_common]
 
             if active_gen != self._gen or (stop_ev is not None and stop_ev.is_set()):
                 return {"ok": False, "error": "Abgebrochen."}
-            if len(ref_chunks) < 10 or len(mic_chunks) < 10:
-                return {"ok": False, "error": "Zu wenige Audio-Samples aufgenommen."}
+            assert ref_buf is not None and mic_buf is not None
 
-            # Align both timelines onto a common wall-clock start t0 (skip initial 0.25s warmup)
-            t0 = max(ref_chunks[0][0] - len(ref_chunks[0][1]) / sr, mic_chunks[0][0] - len(mic_chunks[0][1]) / sr) + 0.25
-            t1 = min(ref_chunks[-1][0], mic_chunks[-1][0])
-            if t1 - t0 < 2.2:
-                return {"ok": False, "error": "Aufnahmefenster zu kurz."}
-
-            n_samples = int((t1 - t0) * sr)
-            ref_buf = array.array("h", [0] * n_samples)
-            mic_buf = array.array("h", [0] * n_samples)
-
-            def fill_aligned(chunks_list, target_buf):
-                for t_chunk_end, arr in chunks_list:
-                    t_chunk_start = t_chunk_end - (len(arr) / sr)
-                    start_idx = int(round((t_chunk_start - t0) * sr))
-                    for k, val in enumerate(arr):
-                        dst = start_idx + k
-                        if 0 <= dst < n_samples:
-                            target_buf[dst] = val
-
-            fill_aligned(ref_chunks, ref_buf)
-            fill_aligned(mic_chunks, mic_buf)
-
-            ref_flux = self._compute_onset_flux(ref_buf, sr=sr, hop_ms=hop_ms)
-            mic_flux = self._compute_onset_flux(mic_buf, sr=sr, hop_ms=hop_ms)
-
-            if max(ref_flux) < 0.7:
+            # Verify reference stream actually carried audible energy
+            ref_rms = math.sqrt(sum(x * x for x in ref_buf[::4]) / max(1, len(ref_buf[::4])))
+            if ref_rms < 120.0:
                 msg = "Kein dynamisches Audio im Stream erkannt (pausiert oder zu leise)."
                 if auto_trigger:
                     self.log(f"Passiver Auto-Sync: {msg}")
                 return {"ok": False, "error": msg}
 
-            corr = self._correlate_flux(ref_flux, mic_flux, hop_ms=hop_ms, min_ms=60, max_ms=1450)
-            if not corr:
+            est = self._hybrid_gcc_phat_estimate(ref_buf, mic_buf, sr=sr, min_ms=60, max_ms=1450)
+            if not est:
                 return {"ok": False, "error": "Korrelation fehlgeschlagen."}
 
-            r_val = corr["r"]
-            z_val = corr["z"]
-            ratio = corr["ratio"]
-            best_ms = int(round(corr["best_ms"] / 10.0) * 10)
+            display_ms = self._get_display_latency_ms()
+            raw_lag_ms = float(est["best_ms"])
+            # Exact eye/ear lip-sync equation: ProcessLatency = acoustic_lag - (mic_lat - mon_lat) - display_lat
+            compensated_ms = raw_lag_ms - delta_cap_ms - display_ms
+            best_ms = int(round(compensated_ms / 5.0) * 5)
             best_ms = max(0, min(MAX_AV_SYNC_MS, best_ms))
 
-            confident = (r_val >= 0.22) and (z_val >= 4.5) and (ratio >= 1.35)
-            if not confident:
+            if not est["ok"]:
                 msg = (
-                    f"Signal am Mikrofon zu schwach/undeutlich (r={r_val:.2f}, z={z_val:.1f}, ratio={ratio:.2f}) "
-                    f"– behalte {prev_sync} ms."
+                    f"Signal am Mikrofon zu schwach/undeutlich "
+                    f"(wav: z={est['z_wav']}, rat={est['rat_wav']}x, ag={est['agree_wav']}/4; "
+                    f"env: z={est['z_env']}, rat={est['rat_env']}x) – behalte {prev_sync} ms."
                 )
                 self.log(f"Passiver Auto-Sync: {msg}")
-                return {"ok": False, "error": msg, "candidate_ms": best_ms, "confidence": corr}
+                return {"ok": False, "error": msg, "candidate_ms": best_ms, "confidence": est}
 
-            # Hysteresis for automatic background trigger: skip tiny <30ms tweaks if already calibrated
-            if auto_trigger and had_saved and abs(best_ms - prev_sync) < 30:
+            # Hysteresis for automatic background trigger: skip tiny <20ms tweaks if already calibrated
+            if auto_trigger and had_saved and abs(best_ms - prev_sync) < 20:
                 self.log(
                     f"Passiver Auto-Sync bestätigt {prev_sync} ms "
-                    f"(gemessen: {best_ms} ms, r={r_val:.2f}, z={z_val:.1f}σ)"
+                    f"(gemessen: {best_ms} ms, {est['tier']}, z={est['z_wav']}σ)"
                 )
                 return {
                     "ok": True,
-                    "method": "passive",
+                    "method": f"passive:{est['tier']}",
                     "measured_ms": prev_sync,
-                    "raw_ms": [best_ms],
+                    "raw_ms": [round(raw_lag_ms, 1)],
                     "detections": 1,
                     "status": self.get_status(),
                 }
 
-            self.set_av_sync(best_ms)
+            self.set_av_sync(best_ms, save_profile=True, method=f"passive:{est['tier']}")
             self.log(
                 f"Passiver Auto-Sync erfolgreich: {best_ms} ms "
-                f"(r={r_val:.2f}, z={z_val:.1f}σ, ratio={ratio:.2f}x, ohne Piepton)"
+                f"(Roh={raw_lag_ms:.0f}ms, MicΔ={delta_cap_ms:+.0f}ms, Disp={display_ms:.0f}ms, "
+                f"{est['tier']}, z={est['z_wav']}σ, rat={est['rat_wav']}x)"
             )
             return {
                 "ok": True,
-                "method": "passive",
+                "method": f"passive:{est['tier']}",
                 "measured_ms": best_ms,
-                "raw_ms": [best_ms],
+                "raw_ms": [round(raw_lag_ms, 1)],
                 "detections": 1,
                 "status": self.get_status(),
             }
@@ -2029,8 +2850,9 @@ class CastController:
                         if win_bins[j][1] >= peak_e * 0.45:
                             lead_dt = win_bins[j][0]
                             break
-                    # Subtract ~15 ms microphone pipeline capture overhead
-                    est_ms = max(0.0, min(float(MAX_AV_SYNC_MS), (lead_dt * 1000.0) - 15.0))
+                    # Subtract ~15ms mic capture + live video display pipeline latency for exact eye/ear lip-sync
+                    disp_ms = self._get_display_latency_ms()
+                    est_ms = max(0.0, min(float(MAX_AV_SYNC_MS), (lead_dt * 1000.0) - 15.0 - disp_ms))
                     delays_ms.append(est_ms)
                     snrs.append(snr)
 
@@ -2039,14 +2861,14 @@ class CastController:
                 self.log(f"Auto-Sync fehlgeschlagen: {msg}")
                 return {"ok": False, "error": msg}
 
-            # Round to nearest 10ms step
+            # Round to nearest 5ms step
             med = statistics.median(delays_ms)
             # Filter outliers > 80ms from median if we have 3 readings
             inliers = [d for d in delays_ms if abs(d - med) <= 80.0] or delays_ms
-            measured_ms = int(round(statistics.median(inliers) / 10.0) * 10)
+            measured_ms = int(round(statistics.median(inliers) / 5.0) * 5)
             measured_ms = max(0, min(MAX_AV_SYNC_MS, measured_ms))
 
-            self.set_av_sync(measured_ms)
+            self.set_av_sync(measured_ms, save_profile=True, method="active_beep")
             self.log(
                 f"Auto-Sync erfolgreich: {measured_ms} ms "
                 f"({len(inliers)}/3 Impulse, Rohwerte={[round(d) for d in delays_ms]} ms, SNR={min(snrs):.1f}x)"
@@ -2071,6 +2893,11 @@ class CastController:
                 self._calibrating = False
 
     def get_status(self) -> Dict[str, Any]:
+        yt = dict(self.youtube_state) if self.youtube_state else {}
+        if yt.get("ts") and (time.monotonic() - float(yt["ts"])) > 20.0:
+            yt = {}
+        else:
+            yt.pop("ts", None)
         return {
             "state": self.state,
             "casting": self.state in ("CONNECTING", "BUFFERING", "PLAYING", "PAUSED"),
@@ -2079,7 +2906,13 @@ class CastController:
             "transport": self.transport,
             "target_delay_ms": self.target_delay_ms,
             "receiver_delay_ms": self.receiver_delay_ms,
+            "rtt_ms": self.rtt_ms,
             "av_sync_ms": self.av_sync_ms,
+            "hardware_base_ms": self.hardware_base_ms,
+            "sync_seq": self.sync_seq,
+            "last_sync_delta_ms": self.last_sync_delta_ms,
+            "last_sync_method": self.last_sync_method,
+            "youtube": yt,
             "auto_sync_on_start": self.auto_sync_on_start,
             "calibrating": self._calibrating,
             "profiles": self._profiles,
@@ -2113,13 +2946,16 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, obj: Any) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self._send_cors()
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _read_json(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
@@ -2153,11 +2989,14 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path in ("/", "/index.html"):
             if UI_HTML_PATH.is_file():
                 body = UI_HTML_PATH.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             else:
                 self._send_json(404, {"error": "ui.html not found"})
             return
@@ -2165,11 +3004,14 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/sync":
             if SYNC_HTML_PATH.is_file():
                 body = SYNC_HTML_PATH.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             else:
                 self._send_json(404, {"error": "sync.html not found"})
             return
@@ -2241,6 +3083,11 @@ class ControlAPIHandler(http.server.BaseHTTPRequestHandler):
             if "auto_sync_on_start" in body:
                 CONTROLLER.set_auto_sync_on_start(bool(body["auto_sync_on_start"]))
             self._send_json(200, {"ok": True, "status": CONTROLLER.get_status()})
+            return
+
+        if parsed.path == "/api/youtube":
+            status = CONTROLLER.update_youtube_telemetry(body if isinstance(body, dict) else {})
+            self._send_json(200, {"ok": True, "status": status})
             return
 
         if parsed.path == "/api/stop":

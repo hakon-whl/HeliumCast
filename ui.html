@@ -182,15 +182,16 @@
     </div>
     <div class="setting-row">
       <span class="setting-label">Puffer</span>
-      <div class="seg"><button id="lat20" class="active">20 ms</button><button id="lat40">40 ms</button><button id="lat100">100 ms</button></div>
+      <div class="seg"><button id="lat20">20</button><button id="lat40" class="active">40</button><button id="lat100">100</button><button id="lat200">200 ms</button></div>
     </div>
     <div class="setting-row">
       <span class="setting-label">Video-Sync</span>
       <div style="display:flex;align-items:center;gap:6px;flex:1;max-width:176px;">
-        <input id="syncSlider" class="vol-slider" type="range" min="0" max="1500" step="10" value="220">
-        <span id="syncMs" class="vol-pct" style="width:44px;">220ms</span>
+        <input id="syncSlider" class="vol-slider" type="range" min="0" max="1500" step="5" value="280">
+        <span id="syncMs" class="vol-pct" style="width:44px;">280ms</span>
       </div>
     </div>
+    <div id="syncTelemetry" class="setting-label" style="font-size:10.5px;opacity:0.85;display:none;"></div>
     <div class="setting-row">
       <span class="setting-label">Auto-Sync</span>
       <div class="seg"><button id="autoOn" class="active">Ein</button><button id="autoOff">Aus</button></div>
@@ -206,8 +207,8 @@
 <script>
 const API = "";
 let selectedMode = localStorage.getItem("helium_cast_mode") || "helium";
-let selectedLatency = Number(localStorage.getItem("helium_cast_latency") || 20);
-let selectedSync = Number(localStorage.getItem("helium_cast_sync") || 150);
+let selectedLatency = Number(localStorage.getItem("helium_cast_latency") || 40);
+let selectedSync = Number(localStorage.getItem("helium_cast_sync") || 280);
 let currentStatus = null, devices = [], volTimer = null, syncTimer = null;
 const $ = (id) => document.getElementById(id);
 const SVG_SPEAKER = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><circle cx="12" cy="14" r="4"/><line x1="12" y1="6" x2="12.01" y2="6"/></svg>';
@@ -216,10 +217,10 @@ const SVG_TV = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strok
 const SVG_VOL_ON = '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>';
 const SVG_VOL_MUTE = '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>';
 function setMode(m, p=true){ selectedMode = m==="system"?"system":"helium"; if(p) localStorage.setItem("helium_cast_mode",selectedMode); $("modeHelium").classList.toggle("active",selectedMode==="helium"); $("modeSystem").classList.toggle("active",selectedMode==="system"); }
-function setLatency(ms, r=true){ selectedLatency=[20,40,100].includes(ms)?ms:20; localStorage.setItem("helium_cast_latency",String(selectedLatency)); $("lat20").classList.toggle("active",selectedLatency===20); $("lat40").classList.toggle("active",selectedLatency===40); $("lat100").classList.toggle("active",selectedLatency===100); if(r && currentStatus && currentStatus.casting && currentStatus.device) startCast(currentStatus.device); }
+function setLatency(ms, r=true){ selectedLatency=[20,40,100,200].includes(ms)?ms:40; localStorage.setItem("helium_cast_latency",String(selectedLatency)); $("lat20").classList.toggle("active",selectedLatency===20); $("lat40").classList.toggle("active",selectedLatency===40); $("lat100").classList.toggle("active",selectedLatency===100); $("lat200").classList.toggle("active",selectedLatency===200); if(r && currentStatus && currentStatus.casting && currentStatus.device) startCast(currentStatus.device); }
 function setSyncUI(ms){ selectedSync=Math.max(0,Math.min(1500,Number(ms)||0)); $("syncSlider").value=selectedSync; $("syncMs").textContent=`${selectedSync}ms`; }
 $("modeHelium").onclick=()=>setMode("helium"); $("modeSystem").onclick=()=>setMode("system");
-$("lat20").onclick=()=>setLatency(20); $("lat40").onclick=()=>setLatency(40); $("lat100").onclick=()=>setLatency(100);
+$("lat20").onclick=()=>setLatency(20); $("lat40").onclick=()=>setLatency(40); $("lat100").onclick=()=>setLatency(100); $("lat200").onclick=()=>setLatency(200);
 $("syncSlider").oninput=(e)=>{ const ms=Number(e.target.value); setSyncUI(ms); clearTimeout(syncTimer); syncTimer=setTimeout(async()=>{ syncTimer=null; if(currentStatus && currentStatus.casting) await fetch(`${API}/api/sync`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({av_sync_ms:ms})}); },80); };
 function setAutoSyncUI(en){ $("autoOn").classList.toggle("active",!!en); $("autoOff").classList.toggle("active",!en); }
 async function setAutoSync(en){ setAutoSyncUI(en); try{ await fetch(`${API}/api/settings`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({auto_sync_on_start:!!en})}); }catch(_){} }
@@ -244,9 +245,11 @@ function renderStatus(st){
     const ml=st.mode==="system"?"PC":"Helium";
     $("activeMeta").textContent=st.transport==="udp_opus"?`${ml} · Opus 256k · ${st.receiver_delay_ms||st.target_delay_ms} ms`:`${ml} · WAV`;
     if(st.av_sync_ms!=null && !syncTimer) setSyncUI(st.av_sync_ms);
+    const tel=$("syncTelemetry");
+    if(tel){ const parts=[]; if(st.hardware_base_ms!=null) parts.push(`Basis ${st.hardware_base_ms}ms + ${st.receiver_delay_ms||st.target_delay_ms}ms`); if(st.rtt_ms!=null) parts.push(`RTT ${st.rtt_ms}ms`); if(st.youtube&&st.youtube.display_lag_ms!=null) parts.push(`YT Display ${Math.round(st.youtube.display_lag_ms)}ms`); if(st.youtube&&st.youtube.chromium_output_latency_ms!=null) parts.push(`Chrome ${st.youtube.chromium_output_latency_ms}ms`); tel.textContent=parts.join(" · "); tel.style.display=parts.length?"block":"none"; }
     if(st.volume!=null && !volTimer){ const p=Math.round(st.volume*100); $("volSlider").value=p; $("volPct").textContent=`${p}%`; }
     $("volIcon").innerHTML=st.muted?SVG_VOL_MUTE:SVG_VOL_ON;
-  } else card.classList.remove("visible");
+  } else { card.classList.remove("visible"); const tel=$("syncTelemetry"); if(tel) tel.style.display="none"; }
   if(st.logs && st.logs.length) $("debugLogs").textContent=st.logs.slice(-20).join("\n");
   renderDevices();
 }
